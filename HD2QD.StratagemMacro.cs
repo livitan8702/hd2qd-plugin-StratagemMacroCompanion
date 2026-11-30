@@ -1,3 +1,4 @@
+
 // StratagemMacro companion, reworked as a HD2 Mod Quick Deploy plugin.
 //
 // The original file was a standalone console program (StratagemMacroCompanion.exe) that watches the
@@ -44,6 +45,9 @@ using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+
+using System.Reflection;
+using System.Windows.Threading;
 
 [assembly: AssemblyTitle("HD2QD.StratagemMacro")]
 [assembly: AssemblyProduct("Stratagem Macro Companion")]

@@ -1,0 +1,60 @@
+name: Build HD2QD Plugin DLL
+
+# 触发方式：推送到 main 分支，或在 Actions 页面手动点 "Run workflow"
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    # 关键：必须是 Windows 运行器。WPF 类库 + .NET Framework 4.8 只能在
+    # Windows + Visual Studio 环境里编译，Linux/Mac 运行器产不出可加载的 dll。
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 找到插件源码（请确保仓库里有 HD2QD.StratagemMacro.cs）
+      - name: Verify source file
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "HD2QD.StratagemMacro.cs")) {
+            Write-Error "仓库根目录未找到 HD2QD.StratagemMacro.cs，请先把它一起提交上来。"
+            exit 1
+          }
+          Write-Host "找到源文件，开始生成工程文件。"
+
+      # 现场写出 SDK 风格的 csproj（net48 + WPF），无需在仓库里单独放 .csproj
+      - name: Create project file
+        shell: pwsh
+        run: |
+          $csproj = @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net48</TargetFramework>
+              <UseWPF>true</UseWPF>
+              <AssemblyName>HD2QD.StratagemMacro</AssemblyName>
+              <RootNamespace>HD2QD.StratagemMacro</RootNamespace>
+              <LangVersion>latest</LangVersion>
+              <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+              <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+            </PropertyGroup>
+          </Project>
+          '@
+          Set-Content -Path "HD2QD.StratagemMacro.csproj" -Value $csproj -Encoding UTF8
+
+      # 用 dotnet build 编译（windows-latest 自带 .NET SDK 与 .NET Framework 4.8 targeting pack）
+      - name: Build DLL
+        shell: pwsh
+        run: |
+          dotnet build "HD2QD.StratagemMacro.csproj" -c Release -o out
+
+      # 把编译产物作为 artifact 上传，运行结束后在页面下载
+      - name: Upload DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HD2QD.StratagemMacro-dll
+          path: out/HD2QD.StratagemMacro.dll
+          if-no-files-found: error

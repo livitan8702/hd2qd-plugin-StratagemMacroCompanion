@@ -29,10 +29,13 @@ jobs:
 
       # 现场写出 SDK 风格 csproj（net48 + WPF）。
       # 用单行 base64 内嵌，规避 PowerShell here-string 结束符必须顶格而与 YAML 冲突的问题。
+      # 本版已加入 <GenerateAssemblyInfo>false</GenerateAssemblyInfo>：
+      # 源码里手写了 [assembly: AssemblyTitle] 等特性，若不禁用工程自动生成的
+      # AssemblyInfo.cs，两份特性会重复，导致 error CS0579。关掉自动生成后源码手写那份即唯一定义。
       - name: Create project file
         shell: pwsh
         run: |
-          $b64 = 'PFByb2plY3QgU2RrPSJNaWNyb3NvZnQuTkVULlNkayI+CiAgPFByb3BlcnR5R3JvdXA+CiAgICA8VGFyZ2V0RnJhbWV3b3JrPm5ldDQ4PC9UYXJnZXRGcmFtZXdvcms+CiAgICA8VXNlV1BGPnRydWU8L1VzZVdQRj4KICAgIDxBc3NlbWJseU5hbWU+SEQyUUQuU3RyYXRhZ2VtTWFjcm88L0Fzc2VtYmx5TmFtZT4KICAgIDxSb290TmFtZXNwYWNlPkhEMlFELlN0cmF0YWdlbU1hY3JvPC9Sb290TmFtZXNwYWNlPgogICAgPExhbmdWZXJzaW9uPmxhdGVzdDwvTGFuZ1ZlcnNpb24+CiAgICA8QXBwZW5kVGFyZ2V0RnJhbWV3b3JrVG9PdXRwdXRQYXRoPmZhbHNlPC9BcHBlbmRUYXJnZXRGcmFtZXdvcmtUb091dHB1dFBhdGg+CiAgICA8RW5hYmxlRGVmYXVsdENvbXBpbGVJdGVtcz50cnVlPC9FbmFibGVEZWZhdWx0Q29tcGlsZUl0ZW1zPgogIDwvUHJvcGVydHlHcm91cD4KPC9Qcm9qZWN0Pg=='
+          $b64 = 'PFByb2plY3QgU2RrPSJNaWNyb3NvZnQuTkVULlNkayI+CiAgPFByb3BlcnR5R3JvdXA+CiAgICA8VGFyZ2V0RnJhbWV3b3JrPm5ldDQ4PC9UYXJnZXRGcmFtZXdvcms+CiAgICA8VXNlV1BGPnRydWU8L1VzZVdQRj4KICAgIDxBc3NlbWJseU5hbWU+SEQyUUQuU3RyYXRhZ2VtTWFjcm88L0Fzc2VtYmx5TmFtZT4KICAgIDxSb290TmFtZXNwYWNlPkhEMlFELlN0cmF0YWdlbU1hY3JvPC9Sb290TmFtZXNwYWNlPgogICAgPExhbmdWZXJzaW9uPmxhdGVzdDwvTGFuZ1ZlcnNpb24+CiAgICA8QXBwZW5kVGFyZ2V0RnJhbWV3b3JrVG9PdXRwdXRQYXRoPmZhbHNlPC9BcHBlbmRUYXJnZXRGcmFtZXdvcmtUb091dHB1dFBhdGg+CiAgICA8RW5hYmxlRGVmYXVsdENvbXBpbGVJdGVtcz50cnVlPC9FbmFibGVEZWZhdWx0Q29tcGlsZUl0ZW1zPgogICAgPEdlbmVyYXRlQXNzZW1ibHlJbmZvPmZhbHNlPC9HZW5lcmF0ZUFzc2VtYmx5SW5mbz4KICAgIDxHZW5lcmF0ZVRhcmdldEZyYW1ld29ya0F0dHJpYnV0ZT5mYWxzZTwvR2VuZXJhdGVUYXJnZXRGcmFtZXdvcmtBdHRyaWJ1dGU+CiAgPC9Qcm9wZXJ0eUdyb3VwPgo8L1Byb2plY3Q+Cg=='
           $csproj = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
           Set-Content -Path "HD2QD.StratagemMacro.csproj" -Value $csproj -Encoding UTF8
 

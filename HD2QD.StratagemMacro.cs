@@ -113,7 +113,8 @@ namespace HD2QD.StratagemMacro
         {
             Prepare(host);
             EnsureWorker(host);
-            return false;
+            // Return true so the manager re-reads status and shows this card running.
+            return true;
         }
 
         // ---- window: Open -----------------------------------------------------------------
@@ -151,12 +152,24 @@ namespace HD2QD.StratagemMacro
             // so only the reference is dropped here.
             logBox = null;
             dispatcher = null;
+            if (statusTimer != null) { statusTimer.Stop(); statusTimer = null; }
+        }
+
+        // A one-line state for the panel: running/watching, or why it is not. Names the folder so a wrong
+        // appdata or a game that has not been started once shows up plainly.
+        static string StatusLine(string lang)
+        {
+            bool alive = worker != null && worker.IsAlive;
+            if (alive) return Words.Get(lang, "state_running") + " " + (string.IsNullOrEmpty(watchDir) ? "" : watchDir);
+            if (!pathsReady) return Words.Get(lang, "no_dir");
+            return Words.Get(lang, "state_stopped");
         }
 
         // ---- the interface ----------------------------------------------------------------
         static TextBox logBox;
         static TextBlock stateLine;
         static Dispatcher dispatcher;
+        static DispatcherTimer statusTimer;
 
         static FrameworkElement MakeContent(Dictionary<string, object> host)
         {
@@ -184,12 +197,21 @@ namespace HD2QD.StratagemMacro
 
             stateLine = new TextBlock
             {
-                Text = Words.Get(lang, worker != null ? "state_running" : "state_stopped"),
+                Text = StatusLine(lang),
                 FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
                 Margin = new Thickness(0, 10, 0, 10),
                 Foreground = Brush(host, "Blue"),
             };
             panel.Children.Add(stateLine);
+
+            // Refresh the state line every second so the player can see, without opening a terminal,
+            // whether the companion is actually watching and which folder it watches (this is what the
+            // mod reads back; if this line says "not running" the mod's "Companion is not running" is
+            // explained by the folder/path shown here).
+            statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            statusTimer.Tick += delegate { if (stateLine != null) stateLine.Text = StatusLine(lang); };
+            statusTimer.Start();
 
             logBox = new TextBox
             {
@@ -276,21 +298,48 @@ namespace HD2QD.StratagemMacro
         {
             lock (gate)
             {
-                if (worker != null) return;
-                if (!pathsReady) return;
+                // A thread that has already died must be replaceable, or a crash in the watcher would
+                // leave the card saying "running" forever while nothing actually watches.
+                if (worker != null && worker.IsAlive) return;
+                worker = null;
+                if (!pathsReady)
+                {
+                    Post(host, Words.Get(Lang(host), "no_dir"));
+                    return;
+                }
                 if (!Directory.Exists(watchDir))
                 {
                     Post(host, Words.Get(Lang(host), "no_dir") + " " + watchDir);
                     return;
                 }
                 var start = host;
-                worker = new Thread(() => RunWatcher(start)) { IsBackground = true, Name = "StratagemMacro" };
+                worker = new Thread(() => GuardedWatcher(start)) { IsBackground = true, Name = "StratagemMacro" };
                 worker.Start();
             }
         }
 
         // One companion per folder (the mod's build may run its own on another folder).
         static string folderKey;
+
+        // The watcher thread's entry. Any unexpected throw is reported into the log and the manager's
+        // status bar (and the thread handle is cleared so a retry can happen) instead of dying in silence
+        // the way a background thread does - a silent death is exactly what makes the mod say
+        // "Companion is not running".
+        static void GuardedWatcher(Dictionary<string, object> host)
+        {
+            try
+            {
+                RunWatcher(host);
+            }
+            catch (Exception e)
+            {
+                Post(host, "watcher stopped by an error: " + e.Message);
+            }
+            finally
+            {
+                lock (gate) if (worker != null && !worker.IsAlive) worker = null;
+            }
+        }
 
         static void RunWatcher(Dictionary<string, object> host)
         {

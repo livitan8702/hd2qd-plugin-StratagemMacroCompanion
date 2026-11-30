@@ -1,1 +1,1 @@
-# hd2qd-plugin
+这是为Stratagem-Macro-Companion-v0.7.0（一键战备的配套程序）编写的的插件版本，用于HD2 Mod Quick Deploy管理器。

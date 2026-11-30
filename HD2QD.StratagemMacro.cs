@@ -272,12 +272,15 @@ namespace HD2QD.StratagemMacro
             if (host == null) return;
             saved = host;
             if (pathsReady) return;
+            // The mod writes its link / status / keys files ONLY to %APPDATA%\Arrowhead\Helldivers2
+            // (the Roaming AppData), exactly where the original StratagemMacroCompanion.exe watched.
+            // host["data"] is the game's INSTALL folder (…\steamapps\common\Helldivers 2\data) - it is
+            // NOT where the mod talks, so it must never be used as the watch folder here.
             string appdata = host.TryGetValue("appdata", out var a) ? a as string : null;
-            string dir = host.TryGetValue("data", out var d) ? d as string : null;
-            if (string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(appdata))
-                dir = Path.Combine(appdata, "Arrowhead", "Helldivers2");
-            if (string.IsNullOrEmpty(dir)) dir = appdata;
-            if (string.IsNullOrEmpty(dir)) return;
+            if (string.IsNullOrEmpty(appdata))
+                appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(appdata)) return;
+            string dir = Path.Combine(appdata, "Arrowhead", "Helldivers2");
             watchDir = dir;
             linkPath = Path.Combine(dir, LinkName);
             statusPath = Path.Combine(dir, StatusName);

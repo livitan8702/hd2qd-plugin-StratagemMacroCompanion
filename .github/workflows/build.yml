@@ -1,3 +1,4 @@
+
 name: Build HD2QD Plugin DLL
 
 # 触发方式：推送到 main 分支，或在 Actions 页面手动点 "Run workflow"
@@ -9,12 +10,12 @@ on:
 jobs:
   build:
     # 关键：必须是 Windows 运行器。WPF 类库 + .NET Framework 4.8 只能在
-    # Windows + Visual Studio 环境里编译，Linux/Mac 运行器产不出可加载的 dll。
+    # Windows + Visual Studio(MSBuild) 环境里编译，Linux/Mac 运行器产不出可加载的 dll。
     runs-on: windows-latest
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # 找到插件源码（请确保仓库里有 HD2QD.StratagemMacro.cs）
       - name: Verify source file
@@ -26,30 +27,27 @@ jobs:
           }
           Write-Host "找到源文件，开始生成工程文件。"
 
-      # 现场写出 SDK 风格的 csproj（net48 + WPF），无需在仓库里单独放 .csproj
+      # 现场写出 SDK 风格 csproj（net48 + WPF）。
+      # 用单行 base64 内嵌，规避 PowerShell here-string 结束符必须顶格而与 YAML 冲突的问题。
       - name: Create project file
         shell: pwsh
         run: |
-          $csproj = @'
-          <Project Sdk="Microsoft.NET.Sdk">
-            <PropertyGroup>
-              <TargetFramework>net48</TargetFramework>
-              <UseWPF>true</UseWPF>
-              <AssemblyName>HD2QD.StratagemMacro</AssemblyName>
-              <RootNamespace>HD2QD.StratagemMacro</RootNamespace>
-              <LangVersion>latest</LangVersion>
-              <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
-              <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
-            </PropertyGroup>
-          </Project>
-          '@
+          $b64 = 'PFByb2plY3QgU2RrPSJNaWNyb3NvZnQuTkVULlNkayI+CiAgPFByb3BlcnR5R3JvdXA+CiAgICA8VGFyZ2V0RnJhbWV3b3JrPm5ldDQ4PC9UYXJnZXRGcmFtZXdvcms+CiAgICA8VXNlV1BGPnRydWU8L1VzZVdQRj4KICAgIDxBc3NlbWJseU5hbWU+SEQyUUQuU3RyYXRhZ2VtTWFjcm88L0Fzc2VtYmx5TmFtZT4KICAgIDxSb290TmFtZXNwYWNlPkhEMlFELlN0cmF0YWdlbU1hY3JvPC9Sb290TmFtZXNwYWNlPgogICAgPExhbmdWZXJzaW9uPmxhdGVzdDwvTGFuZ1ZlcnNpb24+CiAgICA8QXBwZW5kVGFyZ2V0RnJhbWV3b3JrVG9PdXRwdXRQYXRoPmZhbHNlPC9BcHBlbmRUYXJnZXRGcmFtZXdvcmtUb091dHB1dFBhdGg+CiAgICA8RW5hYmxlRGVmYXVsdENvbXBpbGVJdGVtcz50cnVlPC9FbmFibGVEZWZhdWx0Q29tcGlsZUl0ZW1zPgogIDwvUHJvcGVydHlHcm91cD4KPC9Qcm9qZWN0Pg=='
+          $csproj = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
           Set-Content -Path "HD2QD.StratagemMacro.csproj" -Value $csproj -Encoding UTF8
 
-      # 用 dotnet build 编译（windows-latest 自带 .NET SDK 与 .NET Framework 4.8 targeting pack）
+      # 用 VS 自带的 MSBuild 编译（.NET Framework 4.8 WPF 类库最稳妥的方式，
+      # 比 dotnet build 更不容易在 Framework/WPF 引用上出问题）
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
       - name: Build DLL
         shell: pwsh
         run: |
-          dotnet build "HD2QD.StratagemMacro.csproj" -c Release -o out
+          msbuild "HD2QD.StratagemMacro.csproj" -t:restore -p:Configuration=Release
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          msbuild "HD2QD.StratagemMacro.csproj" -t:rebuild -p:Configuration=Release -p:OutputPath=out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       # 把编译产物作为 artifact 上传，运行结束后在页面下载
       - name: Upload DLL artifact

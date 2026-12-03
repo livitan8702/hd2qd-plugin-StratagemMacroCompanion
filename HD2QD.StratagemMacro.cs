@@ -729,7 +729,7 @@ namespace HD2QD.StratagemMacro
                 "zh-CN", new Dictionary<string, string>
                 {
                     { "title", "Stratagem-Macro-Companion" },
-                    { "summary", "在《绝地潜兵 2》窗口位于前台时，为 StratagemMacro MOD 按下战术代码对应的按键。" },
+                    { "summary", "在《绝地潜兵 2》窗口位于前台时，为 StratagemMacro MOD 按下战备代码对应的按键。" },
                     { "hint", "游戏期间请保持管理器运行。Companion会监视游戏的链接文件并按键；关闭此标签只是隐藏日志，后台仍在运行。" },
                     { "state_running", "正在运行：监视游戏的链接文件。" },
                     { "state_stopped", "已停止。" },
@@ -743,8 +743,8 @@ namespace HD2QD.StratagemMacro
                     { "ms", " 毫秒" },
                     { "not_in_front", "未执行：游戏窗口不在前台" },
                     { "steam_unusable", "Steam 目录不可用" },
-                    { "keys_none", "游戏的战术菜单按键：未知" },
-                    { "keys_head", "游戏的战术菜单按键" },
+                    { "keys_none", "游戏的战备菜单按键：未知" },
+                    { "keys_head", "游戏的战备菜单按键" },
                 }
             },
         };

@@ -1,445 +1,260 @@
-// HD2QD.StratagemMacro.cs —— Stratagem Macro Companion 插件版
-// 功能：1) 监听 Link.txt 应答 mod 请求  2) 一键呼叫增援（默认小键盘0）
-// 本版：彻底移除 System.Windows.Forms 依赖，改用自定义虚拟键码常量，
-//       不再需要 csproj 引用 System.Windows.Forms.dll。
+// HD2QD.StratagemMacro.cs
+// Stratagem Macro Companion -- HD2 Mod Quick Deploy 插件版（按官方 plugin-authors 规范重写）
+// 契约：单个名为 Plugin 的公开类；Api/Kind 为 const；host 为纯 Dictionary<string,object>；
+//       不引用任何宿主类型；不使用键盘钩子（官方禁止，反作弊风险）。
+// 功能：1) 后台监听 %APPDATA%\Arrowhead\Helldivers2\StratagemMacro-Link.txt，逐 seq 应答 mod 请求，
+//          回写 StratagemMacro-Companion.txt（seq / result done <ms> / end）
+//       2) 卡片按钮【一键呼叫增援】：按住 Ctrl，依次发 上 下 右 左 上，键位/延迟可在插件配置文件自定义
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Threading;
 
-// ---------- 插件宿主接口（自包含） ----------
-public interface IHD2QDPlugin
+public class Plugin
 {
-    string Name { get; }
-    string Description { get; }
-    void Init(IHD2QDPluginHost host);
-    bool Start();
-    void Stop();
-}
-
-public interface IHD2QDPluginHost
-{
-    string this[string key] { get; }
-    void Log(string message);
-}
-
-public class HD2QDStratagemMacro : IHD2QDPlugin
-{
-    // ---------- 虚拟键码常量（替代 System.Windows.Forms.Keys） ----------
-    private const ushort VK_BACK     = 0x08;
-    private const ushort VK_TAB      = 0x09;
-    private const ushort VK_RETURN   = 0x0D;
-    private const ushort VK_SHIFT    = 0x10;
-    private const ushort VK_CONTROL  = 0x11;
-    private const ushort VK_MENU     = 0x12;   // Alt
-    private const ushort VK_PAUSE    = 0x13;
-    private const ushort VK_CAPITAL  = 0x14;
-    private const ushort VK_ESCAPE   = 0x1B;
-    private const ushort VK_SPACE    = 0x20;
-    private const ushort VK_PRIOR    = 0x21;   // PageUp
-    private const ushort VK_NEXT     = 0x22;   // PageDown
-    private const ushort VK_END      = 0x23;
-    private const ushort VK_HOME     = 0x24;
-    private const ushort VK_LEFT     = 0x25;
-    private const ushort VK_UP       = 0x26;
-    private const ushort VK_RIGHT    = 0x27;
-    private const ushort VK_DOWN     = 0x28;
-    private const ushort VK_INSERT   = 0x2D;
-    private const ushort VK_DELETE   = 0x2E;
-    private const ushort VK_LWIN     = 0x5B;
-    private const ushort VK_RWIN     = 0x5C;
-    private const ushort VK_NUMPAD0  = 0x60;
-    private const ushort VK_DIVIDE   = 0x6F;
-    private const ushort VK_NUMLOCK  = 0x90;
-    private const ushort VK_SCROLL   = 0x91;
-    private const ushort VK_LSHIFT   = 0xA0;
-    private const ushort VK_RSHIFT   = 0xA1;
-    private const ushort VK_LCONTROL = 0xA2;
-    private const ushort VK_RCONTROL = 0xA3;
-    private const ushort VK_LMENU    = 0xA4;
-    private const ushort VK_RMENU    = 0xA5;
-
-    // ---------- 插件宿主接口 ----------
-    private IHD2QDPluginHost host;
-    private Thread worker;
-    private volatile bool running;
-    private string watchDir;
-    private string statusLine = "Stopped.";
-
-    // ---------- 热键与序列状态 ----------
-    private IntPtr hookHandle = IntPtr.Zero;
-    private LowLevelKeyboardProc hookProc;
-    private volatile int seqBusy;
-    private string hotkeyName = "NumPad0";
+    // ---------- 必需成员（管理器在运行插件任何代码前读取 Api/Kind） ----------
+    public const int Api = 2;
+    public const string Kind = "panel";
 
     // ---------- 功能命名 ----------
     private const string FeatureName = "一键呼叫增援";
 
-    public string Name => "Stratagem Macro Companion";
-    public string Description =>
-        "Watches StratagemMacro-Link.txt and presses stratagem keys. " +
-        "【一键呼叫增援】默认小键盘0触发序列，可在面板自定义热键。";
+    // ---------- 监视目录 / 状态 ----------
+    private static string watchDir;
+    private static string homeDir;
+    private static string statusLine = "Stopped.";
+    private static volatile bool running;
+    private static Thread worker;
+    private static Mutex singleInstance;
+    private static string settingsPath;
 
-    public void Init(IHD2QDPluginHost host)
+    private static int lastSeq = -1;
+    private static int lastElapsedMs = -1;
+    private static DateTime lastAnswerAt = DateTime.MinValue;
+
+    public static string Title(string lang)
     {
-        this.host = host;
-        Prepare();
+        return IsZh(lang) ? "战备宏助手" : "Stratagem Macro Companion";
     }
 
-    // ---------- 目录推导：始终用 Roaming ----------
-    private void Prepare()
+    public static string Summary(string lang)
     {
-        string appdata = null;
-        try { appdata = host != null ? host["appdata"] : null; } catch { }
-        if (string.IsNullOrEmpty(appdata))
+        return IsZh(lang)
+            ? "监听 StratagemMacro-Link.txt，替游戏内 mod 自动按战备码；并提供一键呼叫增援按钮。"
+            : "Watches StratagemMacro-Link.txt and presses stratagem keys for the in-game mod; plus a one-key reinforcement button.";
+    }
+
+    private static bool IsZh(string lang)
+    {
+        return lang != null && lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+    }
+
+    // ---------- 生命周期：管理器启动时在后台跑一次 ----------
+    public static bool Start(Dictionary<string, object> host)
+    {
+        ResolveDirs(host);
+        EnsureWatcher();
+        return false;
+    }
+
+    // ---------- 卡片正文 ----------
+    private static TextBlock statusText;
+    private static DispatcherTimer uiTimer;
+
+    public static FrameworkElement Panel(Window owner, Dictionary<string, object> host)
+    {
+        ResolveDirs(host);
+        EnsureWatcher();
+
+        var root = new StackPanel { Margin = new Thickness(12) };
+
+        statusText = new TextBlock
         {
-            appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            Text = BuildStatus(),
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 13,
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        root.Children.Add(statusText);
+
+        var btn = new Button
+        {
+            Content = FeatureName,
+            Padding = new Thickness(14, 6, 14, 6),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            FontSize = 14
+        };
+        btn.Click += (s, e) => TriggerReinforcement();
+        root.Children.Add(btn);
+
+        var hint = new TextBlock
+        {
+            Text = IsZh(GetLang(host))
+                ? "提示：游戏里按 mod 快捷键由本助手自动应答；本按钮在当前激活的游戏窗口里直接发送增援码。\n自定义键位与延迟请编辑配置文件：" + (settingsPath ?? "")
+                : "Tip: in-game mod hotkeys are answered automatically; this button sends the reinforcement code to the active game window.\nCustomize keys/delays in: " + (settingsPath ?? ""),
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 11,
+            Opacity = 0.75,
+            Margin = new Thickness(0, 10, 0, 0)
+        };
+        root.Children.Add(hint);
+
+        if (uiTimer == null)
+        {
+            uiTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            uiTimer.Tick += (s, e) => { if (statusText != null) statusText.Text = BuildStatus(); };
+            uiTimer.Start();
         }
+        return root;
+    }
+
+    private static string GetLang(Dictionary<string, object> host)
+    {
+        object v;
+        return (host != null && host.TryGetValue("lang", out v) && v is string) ? (string)v : "en";
+    }
+
+    private static string BuildStatus()
+    {
+        string dir = string.IsNullOrEmpty(watchDir) ? "(unknown dir)" : watchDir;
+        if (!running)
+            return "已停止 / Stopped.\n监视目录 / Watching: " + dir;
+
+        string ans = lastSeq < 0
+            ? "等待 mod 请求... / waiting for mod requests..."
+            : "最近应答 seq " + lastSeq.ToString(CultureInfo.InvariantCulture) +
+              "，用时 " + lastElapsedMs.ToString(CultureInfo.InvariantCulture) + " ms @ " +
+              lastAnswerAt.ToString("HH:mm:ss");
+        return "运行中 / Running.\n监视目录 / Watching: " + dir + "\n" + ans;
+    }
+
+    // ---------- 目录：始终用 Roaming（官方 host["appdata"] 即玩家 Roaming） ----------
+    private static void ResolveDirs(Dictionary<string, object> host)
+    {
+        object h;
+        if (host != null && host.TryGetValue("home", out h) && h is string)
+            homeDir = (string)h;
+
+        string appdata = null;
+        object a;
+        if (host != null && host.TryGetValue("appdata", out a) && a is string)
+            appdata = (string)a;
+        if (string.IsNullOrEmpty(appdata))
+            appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+
         watchDir = Path.Combine(appdata, "Arrowhead", "Helldivers2");
         try { Directory.CreateDirectory(watchDir); } catch { }
+
+        if (!string.IsNullOrEmpty(homeDir))
+        {
+            try { Directory.CreateDirectory(homeDir); } catch { }
+            settingsPath = Path.Combine(homeDir, "StratagemMacro.settings.txt");
+        }
+        else
+        {
+            settingsPath = Path.Combine(watchDir ?? ".", "StratagemMacro.settings.txt");
+        }
     }
 
-    public bool Start()
+    // ---------- 单实例 + 监视线程 ----------
+    private static void EnsureWatcher()
     {
-        if (worker != null && worker.IsAlive) return true;
+        if (running) return;
+        if (string.IsNullOrEmpty(watchDir)) return;
 
-        if (!TryAcquireLock(watchDir))
+        bool createdNew;
+        try
         {
-            statusLine = "Another companion is already running for this folder.";
-            Log(statusLine);
-            return false;
+            singleInstance = new Mutex(true, @"Local\StratagemMacroCompanion", out createdNew);
+            if (!createdNew)
+            {
+                statusLine = "Another companion instance is already running.";
+                return;
+            }
         }
+        catch { /* 无命名对象权限时降级 */ }
 
         running = true;
         worker = new Thread(WatchLoop) { IsBackground = true, Name = "SMC-Watcher" };
         worker.Start();
-
-        InstallHook();
-        Log("Running: watching " + watchDir);
-        Log(FeatureName + " 已就绪，热键：" + ResolveHotkeyName());
-        return true;
     }
 
-    public void Stop()
-    {
-        running = false;
-        RemoveHook();
-        ReleaseLock();
-        var w = worker; worker = null;
-        try { w?.Join(500); } catch { }
-        statusLine = "Stopped.";
-    }
-
-    // ---------- 低级键盘钩子 ----------
-    private delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
-
-    private const int WH_KEYBOARD_LL = 13;
-    private const int WM_KEYDOWN     = 0x0100;
-    private const int WM_SYSKEYDOWN  = 0x0104;
-
-    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-    private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
-
-    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool UnhookWindowsHookEx(IntPtr hhk);
-
-    [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-    private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
-
-    [DllImport("kernel32.dll", CharSet = CharSet.Auto, SetLastError = true)]
-    private static extern IntPtr GetModuleHandle(string lpModuleName);
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct KBDLLHOOKSTRUCT
-    {
-        public uint vkCode, scanCode, flags, time;
-        public IntPtr dwExtraInfo;
-    }
-
-    private void InstallHook()
-    {
-        if (hookHandle != IntPtr.Zero) return;
-        hookProc = HookCallback;
-        using (var p = Process.GetCurrentProcess())
-        using (var m = p.MainModule)
-        {
-            hookHandle = SetWindowsHookEx(WH_KEYBOARD_LL, hookProc,
-                                          GetModuleHandle(m.ModuleName), 0);
-        }
-        if (hookHandle == IntPtr.Zero)
-            Log("Failed to install keyboard hook: " + Marshal.GetLastWin32Error());
-    }
-
-    private void RemoveHook()
-    {
-        if (hookHandle != IntPtr.Zero)
-        {
-            try { UnhookWindowsHookEx(hookHandle); } catch { }
-            hookHandle = IntPtr.Zero;
-        }
-        hookProc = null;
-    }
-
-    private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        try
-        {
-            if (nCode >= 0 &&
-                (wParam == (IntPtr)WM_KEYDOWN || wParam == (IntPtr)WM_SYSKEYDOWN))
-            {
-                var info = Marshal.PtrToStructure<KBDLLHOOKSTRUCT>(lParam);
-                int target = ResolveHotkey();
-                if (target > 0 && (int)info.vkCode == target)
-                {
-                    if (IsGameForeground() && Interlocked.CompareExchange(ref seqBusy, 1, 0) == 0)
-                    {
-                        var t = new Thread(() =>
-                        {
-                            try { CallReinforcement(); }
-                            catch (Exception ex) { Log(FeatureName + " error: " + ex.Message); }
-                            finally { Interlocked.Exchange(ref seqBusy, 0); }
-                        }) { IsBackground = true };
-                        t.Start();
-                        return (IntPtr)1;
-                    }
-                }
-            }
-        }
-        catch (Exception ex) { Log("hook error: " + ex.Message); }
-        return CallNextHookEx(hookHandle, nCode, wParam, lParam);
-    }
-
-    private int ResolveHotkey()
-    {
-        try
-        {
-            string name = host != null ? (host["hotkey"] ?? hotkeyName) : hotkeyName;
-            ushort vk = NameToVk(name);
-            return vk != 0 ? vk : VK_NUMPAD0;
-        }
-        catch { return VK_NUMPAD0; }
-    }
-
-    private string ResolveHotkeyName()
-    {
-        try
-        {
-            string name = host != null ? (host["hotkey"] ?? hotkeyName) : hotkeyName;
-            return string.IsNullOrWhiteSpace(name) ? "NumPad0" : name.Trim();
-        }
-        catch { return "NumPad0"; }
-    }
-
-    // ---------- 键名 -> 虚拟键码（自定义，无 WinForms 依赖） ----------
-    private static ushort NameToVk(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return 0;
-        string n = name.Trim();
-        string lower = n.ToLowerInvariant();
-
-        switch (lower)
-        {
-            case "back": case "backspace": return VK_BACK;
-            case "tab": return VK_TAB;
-            case "return": case "enter": return VK_RETURN;
-            case "shift": return VK_SHIFT;
-            case "control": case "ctrl": case "controlkey": return VK_CONTROL;
-            case "menu": case "alt": return VK_MENU;
-            case "pause": return VK_PAUSE;
-            case "capital": case "capslock": return VK_CAPITAL;
-            case "escape": case "esc": return VK_ESCAPE;
-            case "space": return VK_SPACE;
-            case "prior": case "pageup": return VK_PRIOR;
-            case "next": case "pagedown": return VK_NEXT;
-            case "end": return VK_END;
-            case "home": return VK_HOME;
-            case "left": return VK_LEFT;
-            case "up": return VK_UP;
-            case "right": return VK_RIGHT;
-            case "down": return VK_DOWN;
-            case "insert": return VK_INSERT;
-            case "delete": case "del": return VK_DELETE;
-            case "lwin": case "windows": return VK_LWIN;
-            case "rwin": return VK_RWIN;
-            case "divide": case "dividekey": return VK_DIVIDE;
-            case "numlock": return VK_NUMLOCK;
-            case "scroll": case "scrolllock": return VK_SCROLL;
-            case "lshift": return VK_LSHIFT;
-            case "rshift": return VK_RSHIFT;
-            case "lctrl": case "lcontrol": case "lcontrolkey": return VK_LCONTROL;
-            case "rctrl": case "rcontrol": case "rcontrolkey": return VK_RCONTROL;
-            case "lalt": case "lmenu": return VK_LMENU;
-            case "ralt": case "rmenu": return VK_RMENU;
-        }
-
-        // NumPad0-9 -> 0x60-0x69
-        if (lower.StartsWith("numpad") && n.Length == 7)
-        {
-            int d;
-            if (int.TryParse(n.Substring(6), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 0 && d <= 9)
-                return (ushort)(0x60 + d);
-        }
-
-        // F1-F24
-        if (lower.StartsWith("f") && n.Length >= 2 && n.Length <= 3)
-        {
-            int f;
-            if (int.TryParse(n.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out f) && f >= 1 && f <= 24)
-                return (ushort)(0x70 + (f - 1));
-        }
-
-        // D0-D9 / Number0-9 主键盘 -> 0x30-0x39
-        if (lower.StartsWith("number") && n.Length == 7)
-        {
-            int d;
-            if (int.TryParse(n.Substring(6), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 0 && d <= 9)
-                return (ushort)(0x30 + d);
-        }
-        if ((lower.StartsWith("d")) && n.Length == 2)
-        {
-            int d;
-            if (int.TryParse(n.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 0 && d <= 9)
-                return (ushort)(0x30 + d);
-        }
-
-        // 单字母 A-Z -> 0x41-0x5A；单数字 -> 0x30-0x39
-        if (n.Length == 1)
-        {
-            char c = char.ToUpperInvariant(n[0]);
-            if (c >= 'A' && c <= 'Z') return (ushort)c;
-            if (c >= '0' && c <= '9') return (ushort)(0x30 + (c - '0'));
-        }
-
-        return 0;
-    }
-
-    // ---------- 一键呼叫增援：Ctrl+↑↓→←↑ ----------
-    private void CallReinforcement()
-    {
-        int hold  = ReadModSetting("keyHoldMs", 40);
-        int delay = ReadModSetting("keyDelayMs", 40);
-
-        var seq = new[] { "Up", "Down", "Right", "Left", "Up" };
-
-        SendKey(VK_CONTROL, true);
-        try
-        {
-            foreach (var d in seq)
-            {
-                ushort vk = ResolveKey(d);
-                SendKey(vk, true);
-                Thread.Sleep(hold);
-                SendKey(vk, false);
-                Thread.Sleep(delay);
-            }
-        }
-        finally
-        {
-            SendKey(VK_CONTROL, false);
-        }
-        Log(FeatureName + "：Ctrl+Up+Down+Right+Left+Up 已发送");
-    }
-
-    // ---------- 原有：监视循环 ----------
-    private void WatchLoop()
+    private static void WatchLoop()
     {
         try
         {
             while (running)
             {
-                try { Handle(); }
-                catch (Exception ex) { Log("watch error: " + ex.Message); }
+                try { Handle(); } catch (Exception ex) { statusLine = "watch error: " + ex.Message; }
                 Thread.Sleep(20);
             }
         }
-        catch (Exception ex) { Log("watcher stopped by an error: " + ex.Message); }
+        catch (Exception ex) { statusLine = "watcher stopped: " + ex.Message; }
     }
 
-    // ---------- 原有：Link.txt 请求应答 ----------
-    private void Handle()
+    // ---------- mod 请求应答（核心，逐 seq） ----------
+    private static void Handle()
     {
+        if (string.IsNullOrEmpty(watchDir)) return;
         string link = Path.Combine(watchDir, "StratagemMacro-Link.txt");
         if (!File.Exists(link)) return;
 
+        string content;
+        try { content = File.ReadAllText(link, Encoding.UTF8); }
+        catch { return; } // 可能正被 mod 写，跳过本轮
+        if (string.IsNullOrWhiteSpace(content)) return;
+
+        int seq = ParseInt(content, "seq");
+        if (seq < 0) return;
+
+        string statusPath = Path.Combine(watchDir, "StratagemMacro-Companion.txt");
+        if (File.Exists(statusPath))
+        {
+            string prev;
+            try { prev = File.ReadAllText(statusPath, Encoding.UTF8); } catch { prev = ""; }
+            if (prev.Contains("seq " + seq.ToString(CultureInfo.InvariantCulture)) &&
+                prev.Contains("end " + seq.ToString(CultureInfo.InvariantCulture)))
+                return;
+        }
+
+        var keys = ParseKeys(content);
+        if (keys.Count == 0) return;
+
+        int hold = GetInt("keyHoldMs", 40);
+        int delay = GetInt("keyDelayMs", 40);
+
+        int startMs = Environment.TickCount;
         try
         {
-            string content = File.ReadAllText(link, Encoding.UTF8);
-            if (string.IsNullOrWhiteSpace(content)) return;
-
-            int seq = -1;
-            foreach (var line in content.Split('\n'))
-            {
-                var t = line.Trim();
-                if (t.StartsWith("seq ", StringComparison.OrdinalIgnoreCase))
-                {
-                    int n;
-                    if (int.TryParse(t.Substring(4).Trim(), NumberStyles.Integer,
-                                     CultureInfo.InvariantCulture, out n))
-                        seq = n;
-                    break;
-                }
-            }
-            if (seq < 0) return;
-
-            string statusPath = Path.Combine(watchDir, "StratagemMacro-Companion.txt");
-            if (File.Exists(statusPath))
-            {
-                string prev = File.ReadAllText(statusPath, Encoding.UTF8);
-                if (prev.Contains("seq " + seq) && prev.Contains("end " + seq))
-                    return;
-            }
-
-            var keys = ParseKeys(content);
-            if (keys.Count == 0) return;
-
-            int hold  = ReadModSetting("keyHoldMs", 40);
-            int delay = ReadModSetting("keyDelayMs", 40);
-
-            int startMs = Environment.TickCount;
             SendKey(VK_CONTROL, true);
             try
             {
                 foreach (var k in keys)
                 {
-                    ushort vk = ResolveKey(k);
+                    ushort vk = NameToVk(k);
                     SendKey(vk, true);
                     Thread.Sleep(hold);
                     SendKey(vk, false);
                     Thread.Sleep(delay);
                 }
             }
-            finally
-            {
-                SendKey(VK_CONTROL, false);
-            }
-            int elapsed = Environment.TickCount - startMs;
-
-            WriteStatus(statusPath, seq, elapsed);
+            finally { SendKey(VK_CONTROL, false); }
         }
-        catch (Exception ex) { Log("handle error: " + ex.Message); }
+        catch (Exception ex) { statusLine = "press error: " + ex.Message; return; }
+
+        int elapsed = Environment.TickCount - startMs;
+        WriteStatus(statusPath, seq, elapsed);
+        lastSeq = seq; lastElapsedMs = elapsed; lastAnswerAt = DateTime.Now;
     }
 
-    private List<string> ParseKeys(string content)
-    {
-        var list = new List<string>();
-        foreach (var line in content.Split('\n'))
-        {
-            var t = line.Trim();
-            if (t.StartsWith("key ", StringComparison.OrdinalIgnoreCase))
-            {
-                var k = t.Substring(4).Trim();
-                if (!string.IsNullOrEmpty(k)) list.Add(k);
-            }
-        }
-        return list;
-    }
-
-    private void WriteStatus(string path, int seq, int elapsedMs)
+    private static void WriteStatus(string path, int seq, int elapsedMs)
     {
         try
         {
@@ -449,55 +264,193 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
             sb.AppendLine("end " + seq.ToString(CultureInfo.InvariantCulture));
             File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
         }
-        catch (Exception ex) { Log("status write error: " + ex.Message); }
+        catch (Exception ex) { statusLine = "status write error: " + ex.Message; }
     }
 
-    private ushort ResolveKey(string name)
+    private static int ParseInt(string content, string keyword)
     {
+        foreach (var raw in content.Split('\n'))
+        {
+            var t = raw.Trim();
+            if (t.StartsWith(keyword + " ", StringComparison.OrdinalIgnoreCase))
+            {
+                int n;
+                if (int.TryParse(t.Substring(keyword.Length + 1).Trim(),
+                        NumberStyles.Integer, CultureInfo.InvariantCulture, out n))
+                    return n;
+            }
+        }
+        return -1;
+    }
+
+    private static List<string> ParseKeys(string content)
+    {
+        var list = new List<string>();
+        foreach (var raw in content.Split('\n'))
+        {
+            var t = raw.Trim();
+            if (t.StartsWith("key ", StringComparison.OrdinalIgnoreCase))
+            {
+                var k = t.Substring(4).Trim();
+                if (!string.IsNullOrEmpty(k)) list.Add(k);
+            }
+        }
+        return list;
+    }
+
+    // ---------- 一键呼叫增援（按钮触发，无键盘钩子） ----------
+    private static int seqBusy;
+
+    private static void TriggerReinforcement()
+    {
+        if (!IsGameForeground())
+        {
+            statusLine = "请把游戏窗口置于前台后再点【" + FeatureName + "】。";
+            return;
+        }
+        if (Interlocked.CompareExchange(ref seqBusy, 1, 0) != 0)
+            return;
+
+        var t = new Thread(() =>
+        {
+            try { RunReinforcement(); }
+            catch (Exception ex) { statusLine = FeatureName + " error: " + ex.Message; }
+            finally { Interlocked.Exchange(ref seqBusy, 0); }
+        }) { IsBackground = true };
+        t.Start();
+    }
+
+    private static void RunReinforcement()
+    {
+        int hold = GetInt("keyHoldMs", 40);
+        int delay = GetInt("keyDelayMs", 40);
+
+        bool wasd = GetInt("useWASD", 0) == 1;
+        string[] dirs = wasd
+            ? new[] { "W", "S", "D", "A", "W" }
+            : new[] { "Up", "Down", "Right", "Left", "Up" };
+
+        SendKey(VK_CONTROL, true);
         try
         {
-            string map = host != null ? host["bind_" + name] : null;
-            if (!string.IsNullOrWhiteSpace(map))
+            foreach (var d in dirs)
             {
-                ushort vk = NameToVk(map);
-                if (vk != 0) return vk;
+                ushort vk = NameToVk(d);
+                SendKey(vk, true);
+                Thread.Sleep(hold);
+                SendKey(vk, false);
+                Thread.Sleep(delay);
+            }
+        }
+        finally { SendKey(VK_CONTROL, false); }
+        statusLine = FeatureName + " 已发送：Ctrl + " + string.Join(" ", dirs);
+    }
+
+    // ---------- 插件自定义配置（存于 home 目录，key=value 文本） ----------
+    private static readonly Dictionary<string, string> settings = LoadSettings();
+
+    private static Dictionary<string, string> LoadSettings()
+    {
+        var d = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (settingsPath != null && File.Exists(settingsPath))
+            {
+                foreach (var raw in File.ReadAllLines(settingsPath, Encoding.UTF8))
+                {
+                    var line = raw.Trim();
+                    if (line.Length == 0 || line.StartsWith("#")) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq > 0) d[line.Substring(0, eq).Trim()] = line.Substring(eq + 1).Trim();
+                }
             }
         }
         catch { }
-        switch (name)
-        {
-            case "Up":    return VK_UP;
-            case "Down":  return VK_DOWN;
-            case "Left":  return VK_LEFT;
-            case "Right": return VK_RIGHT;
-        }
-        return VK_UP;
+        return d;
     }
 
-    private int ReadModSetting(string key, int fallback)
+    private static int GetInt(string key, int fallback)
     {
-        try
+        string v;
+        if (settings.TryGetValue(key, out v))
         {
-            string v = host != null ? host[key] : null;
             int n;
             if (int.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out n) && n > 0)
                 return n;
         }
-        catch { }
         return fallback;
     }
 
-    private void SendKey(ushort vk, bool down)
+    // ---------- 键名 -> 虚拟键码（零 WinForms / 零 Enum.Parse） ----------
+    private const ushort VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_SHIFT = 0x10,
+        VK_CONTROL = 0x11, VK_MENU = 0x12, VK_ESCAPE = 0x1B, VK_SPACE = 0x20,
+        VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28,
+        VK_INSERT = 0x2D, VK_DELETE = 0x2E;
+
+    private static ushort NameToVk(string name)
     {
+        if (string.IsNullOrWhiteSpace(name)) return 0;
+        string n = name.Trim().ToLowerInvariant().Replace(" ", "").Replace("_", "");
+
+        switch (n)
+        {
+            case "ctrl": case "control": case "ctrlkey": return VK_CONTROL;
+            case "shift": return VK_SHIFT;
+            case "alt": case "menu": return VK_MENU;
+            case "space": return VK_SPACE;
+            case "enter": case "return": return VK_RETURN;
+            case "esc": case "escape": return VK_ESCAPE;
+            case "tab": return VK_TAB;
+            case "backspace": case "back": return VK_BACK;
+            case "up": case "w": return VK_UP;
+            case "down": case "s": return VK_DOWN;
+            case "left": case "a": return VK_LEFT;
+            case "right": case "d": return VK_RIGHT;
+            case "insert": return VK_INSERT;
+            case "delete": case "del": return VK_DELETE;
+        }
+
+        if (n.StartsWith("f"))
+        {
+            int f;
+            if (int.TryParse(n.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out f)
+                && f >= 1 && f <= 24) return (ushort)(0x6F + f);
+        }
+        if (n.StartsWith("numpad") || n.StartsWith("num"))
+        {
+            string tail = n.StartsWith("numpad") ? n.Substring(6) : n.Substring(3);
+            int d;
+            if (int.TryParse(tail, NumberStyles.Integer, CultureInfo.InvariantCulture, out d)
+                && d >= 0 && d <= 9) return (ushort)(0x60 + d);
+        }
+        if (n.Length == 1)
+        {
+            char c = n[0];
+            if (c >= 'a' && c <= 'z') return (ushort)(c - 32);
+            if (c >= '0' && c <= '9') return (ushort)c;
+        }
+        return 0;
+    }
+
+    // ---------- SendInput ----------
+    private static void SendKey(ushort vk, bool down)
+    {
+        if (vk == 0) return;
         const ushort KEYEVENTF_KEYUP = 0x0002;
         const ushort KEYEVENTF_EXTENDEDKEY = 0x0001;
+
+        bool extended = vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT
+                        || vk == VK_INSERT || vk == VK_DELETE || vk == VK_RETURN;
 
         var inp = new INPUT { type = 1 };
         inp.ki.wVk = vk;
         inp.ki.wScan = 0;
         inp.ki.time = 0;
         inp.ki.dwExtraInfo = IntPtr.Zero;
-        inp.ki.dwFlags = (uint)(down ? KEYEVENTF_EXTENDEDKEY : (KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+        ushort f = 0;
+        if (extended) f |= KEYEVENTF_EXTENDEDKEY;
+        if (!down) f |= KEYEVENTF_KEYUP;
+        inp.ki.dwFlags = f;
 
         SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT)));
     }
@@ -522,39 +475,14 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int max);
 
-    private bool IsGameForeground()
+    private static bool IsGameForeground()
     {
         try
         {
             var sb = new StringBuilder(256);
             GetWindowText(GetForegroundWindow(), sb, sb.Capacity);
-            string t = sb.ToString();
-            return t.IndexOf("Helldivers", StringComparison.OrdinalIgnoreCase) >= 0;
+            return sb.ToString().IndexOf("Helldivers", StringComparison.OrdinalIgnoreCase) >= 0;
         }
         catch { return false; }
-    }
-
-    private void Log(string msg)
-    {
-        statusLine = msg;
-        try { host?.Log(msg); } catch { }
-    }
-
-    // ---------- 互斥锁 ----------
-    private FileStream lockStream;
-    private bool TryAcquireLock(string dir)
-    {
-        try
-        {
-            string f = Path.Combine(dir, ".stratagemmacro.lock");
-            lockStream = new FileStream(f, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            return true;
-        }
-        catch { return false; }
-    }
-    private void ReleaseLock()
-    {
-        try { lockStream?.Close(); } catch { }
-        lockStream = null;
     }
 }

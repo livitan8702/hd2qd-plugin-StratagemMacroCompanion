@@ -1,5 +1,7 @@
-// HD2QD.StratagemMacro.cs - Stratagem Macro Companion 插件版
+// HD2QD.StratagemMacro.cs —— Stratagem Macro Companion 插件版
 // 功能：1) 监听 Link.txt 应答 mod 请求  2) 一键呼叫增援（默认小键盘0）
+// 本版：彻底移除 System.Windows.Forms 依赖，改用自定义虚拟键码常量，
+//       不再需要 csproj 引用 System.Windows.Forms.dll。
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -8,9 +10,8 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
-using System.Windows.Threading;
 
-// ---------- 插件宿主接口（与 HD2 管理器约定一致，置于全局命名空间） ----------
+// ---------- 插件宿主接口（自包含） ----------
 public interface IHD2QDPlugin
 {
     string Name { get; }
@@ -28,6 +29,40 @@ public interface IHD2QDPluginHost
 
 public class HD2QDStratagemMacro : IHD2QDPlugin
 {
+    // ---------- 虚拟键码常量（替代 System.Windows.Forms.Keys） ----------
+    private const ushort VK_BACK     = 0x08;
+    private const ushort VK_TAB      = 0x09;
+    private const ushort VK_RETURN   = 0x0D;
+    private const ushort VK_SHIFT    = 0x10;
+    private const ushort VK_CONTROL  = 0x11;
+    private const ushort VK_MENU     = 0x12;   // Alt
+    private const ushort VK_PAUSE    = 0x13;
+    private const ushort VK_CAPITAL  = 0x14;
+    private const ushort VK_ESCAPE   = 0x1B;
+    private const ushort VK_SPACE    = 0x20;
+    private const ushort VK_PRIOR    = 0x21;   // PageUp
+    private const ushort VK_NEXT     = 0x22;   // PageDown
+    private const ushort VK_END      = 0x23;
+    private const ushort VK_HOME     = 0x24;
+    private const ushort VK_LEFT     = 0x25;
+    private const ushort VK_UP       = 0x26;
+    private const ushort VK_RIGHT    = 0x27;
+    private const ushort VK_DOWN     = 0x28;
+    private const ushort VK_INSERT   = 0x2D;
+    private const ushort VK_DELETE   = 0x2E;
+    private const ushort VK_LWIN     = 0x5B;
+    private const ushort VK_RWIN     = 0x5C;
+    private const ushort VK_NUMPAD0  = 0x60;
+    private const ushort VK_DIVIDE   = 0x6F;
+    private const ushort VK_NUMLOCK  = 0x90;
+    private const ushort VK_SCROLL   = 0x91;
+    private const ushort VK_LSHIFT   = 0xA0;
+    private const ushort VK_RSHIFT   = 0xA1;
+    private const ushort VK_LCONTROL = 0xA2;
+    private const ushort VK_RCONTROL = 0xA3;
+    private const ushort VK_LMENU    = 0xA4;
+    private const ushort VK_RMENU    = 0xA5;
+
     // ---------- 插件宿主接口 ----------
     private IHD2QDPluginHost host;
     private Thread worker;
@@ -47,7 +82,7 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
     public string Name => "Stratagem Macro Companion";
     public string Description =>
         "Watches StratagemMacro-Link.txt and presses stratagem keys. " +
-        "【一键呼叫增援】默认小键盘0触发 Ctrl+↑↓→←↑ 序列，可在面板自定义热键。";
+        "【一键呼叫增援】默认小键盘0触发序列，可在面板自定义热键。";
 
     public void Init(IHD2QDPluginHost host)
     {
@@ -184,11 +219,10 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
         try
         {
             string name = host != null ? (host["hotkey"] ?? hotkeyName) : hotkeyName;
-            if (string.IsNullOrWhiteSpace(name)) name = "NumPad0";
-            return (int)(System.Windows.Forms.Keys)Enum.Parse(
-                typeof(System.Windows.Forms.Keys), name.Trim(), true);
+            ushort vk = NameToVk(name);
+            return vk != 0 ? vk : VK_NUMPAD0;
         }
-        catch { return (int)System.Windows.Forms.Keys.NumPad0; }
+        catch { return VK_NUMPAD0; }
     }
 
     private string ResolveHotkeyName()
@@ -201,6 +235,89 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
         catch { return "NumPad0"; }
     }
 
+    // ---------- 键名 -> 虚拟键码（自定义，无 WinForms 依赖） ----------
+    private static ushort NameToVk(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return 0;
+        string n = name.Trim();
+        string lower = n.ToLowerInvariant();
+
+        switch (lower)
+        {
+            case "back": case "backspace": return VK_BACK;
+            case "tab": return VK_TAB;
+            case "return": case "enter": return VK_RETURN;
+            case "shift": return VK_SHIFT;
+            case "control": case "ctrl": case "controlkey": return VK_CONTROL;
+            case "menu": case "alt": return VK_MENU;
+            case "pause": return VK_PAUSE;
+            case "capital": case "capslock": return VK_CAPITAL;
+            case "escape": case "esc": return VK_ESCAPE;
+            case "space": return VK_SPACE;
+            case "prior": case "pageup": return VK_PRIOR;
+            case "next": case "pagedown": return VK_NEXT;
+            case "end": return VK_END;
+            case "home": return VK_HOME;
+            case "left": return VK_LEFT;
+            case "up": return VK_UP;
+            case "right": return VK_RIGHT;
+            case "down": return VK_DOWN;
+            case "insert": return VK_INSERT;
+            case "delete": case "del": return VK_DELETE;
+            case "lwin": case "windows": return VK_LWIN;
+            case "rwin": return VK_RWIN;
+            case "divide": case "dividekey": return VK_DIVIDE;
+            case "numlock": return VK_NUMLOCK;
+            case "scroll": case "scrolllock": return VK_SCROLL;
+            case "lshift": return VK_LSHIFT;
+            case "rshift": return VK_RSHIFT;
+            case "lctrl": case "lcontrol": case "lcontrolkey": return VK_LCONTROL;
+            case "rctrl": case "rcontrol": case "rcontrolkey": return VK_RCONTROL;
+            case "lalt": case "lmenu": return VK_LMENU;
+            case "ralt": case "rmenu": return VK_RMENU;
+        }
+
+        // NumPad0-9 -> 0x60-0x69
+        if (lower.StartsWith("numpad") && n.Length == 7)
+        {
+            int d;
+            if (int.TryParse(n.Substring(6), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 0 && d <= 9)
+                return (ushort)(0x60 + d);
+        }
+
+        // F1-F24
+        if (lower.StartsWith("f") && n.Length >= 2 && n.Length <= 3)
+        {
+            int f;
+            if (int.TryParse(n.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out f) && f >= 1 && f <= 24)
+                return (ushort)(0x70 + (f - 1));
+        }
+
+        // D0-D9 / Number0-9 主键盘 -> 0x30-0x39
+        if (lower.StartsWith("number") && n.Length == 7)
+        {
+            int d;
+            if (int.TryParse(n.Substring(6), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 0 && d <= 9)
+                return (ushort)(0x30 + d);
+        }
+        if ((lower.StartsWith("d")) && n.Length == 2)
+        {
+            int d;
+            if (int.TryParse(n.Substring(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out d) && d >= 0 && d <= 9)
+                return (ushort)(0x30 + d);
+        }
+
+        // 单字母 A-Z -> 0x41-0x5A；单数字 -> 0x30-0x39
+        if (n.Length == 1)
+        {
+            char c = char.ToUpperInvariant(n[0]);
+            if (c >= 'A' && c <= 'Z') return (ushort)c;
+            if (c >= '0' && c <= '9') return (ushort)(0x30 + (c - '0'));
+        }
+
+        return 0;
+    }
+
     // ---------- 一键呼叫增援：Ctrl+↑↓→←↑ ----------
     private void CallReinforcement()
     {
@@ -209,7 +326,7 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
 
         var seq = new[] { "Up", "Down", "Right", "Left", "Up" };
 
-        SendKey((ushort)System.Windows.Forms.Keys.ControlKey, true);
+        SendKey(VK_CONTROL, true);
         try
         {
             foreach (var d in seq)
@@ -223,9 +340,9 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
         }
         finally
         {
-            SendKey((ushort)System.Windows.Forms.Keys.ControlKey, false);
+            SendKey(VK_CONTROL, false);
         }
-        Log(FeatureName + "：Ctrl+" + string.Join("+", seq) + " 已发送");
+        Log(FeatureName + "：Ctrl+Up+Down+Right+Left+Up 已发送");
     }
 
     // ---------- 原有：监视循环 ----------
@@ -254,7 +371,6 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
             string content = File.ReadAllText(link, Encoding.UTF8);
             if (string.IsNullOrWhiteSpace(content)) return;
 
-            // 解析 seq
             int seq = -1;
             foreach (var line in content.Split('\n'))
             {
@@ -270,7 +386,6 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
             }
             if (seq < 0) return;
 
-            // 检查是否已处理过该 seq
             string statusPath = Path.Combine(watchDir, "StratagemMacro-Companion.txt");
             if (File.Exists(statusPath))
             {
@@ -279,7 +394,6 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
                     return;
             }
 
-            // 执行按键
             var keys = ParseKeys(content);
             if (keys.Count == 0) return;
 
@@ -287,7 +401,7 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
             int delay = ReadModSetting("keyDelayMs", 40);
 
             int startMs = Environment.TickCount;
-            SendKey((ushort)System.Windows.Forms.Keys.ControlKey, true);
+            SendKey(VK_CONTROL, true);
             try
             {
                 foreach (var k in keys)
@@ -301,11 +415,10 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
             }
             finally
             {
-                SendKey((ushort)System.Windows.Forms.Keys.ControlKey, false);
+                SendKey(VK_CONTROL, false);
             }
             int elapsed = Environment.TickCount - startMs;
 
-            // 回写状态（原有 Finish 逻辑）
             WriteStatus(statusPath, seq, elapsed);
         }
         catch (Exception ex) { Log("handle error: " + ex.Message); }
@@ -345,18 +458,20 @@ public class HD2QDStratagemMacro : IHD2QDPlugin
         {
             string map = host != null ? host["bind_" + name] : null;
             if (!string.IsNullOrWhiteSpace(map))
-                return (ushort)(int)(System.Windows.Forms.Keys)Enum.Parse(
-                    typeof(System.Windows.Forms.Keys), map.Trim(), true);
+            {
+                ushort vk = NameToVk(map);
+                if (vk != 0) return vk;
+            }
         }
         catch { }
         switch (name)
         {
-            case "Up":    return (ushort)System.Windows.Forms.Keys.Up;
-            case "Down":  return (ushort)System.Windows.Forms.Keys.Down;
-            case "Left":  return (ushort)System.Windows.Forms.Keys.Left;
-            case "Right": return (ushort)System.Windows.Forms.Keys.Right;
+            case "Up":    return VK_UP;
+            case "Down":  return VK_DOWN;
+            case "Left":  return VK_LEFT;
+            case "Right": return VK_RIGHT;
         }
-        return (ushort)System.Windows.Forms.Keys.Up;
+        return VK_UP;
     }
 
     private int ReadModSetting(string key, int fallback)

@@ -1,4 +1,4 @@
-// HD2QD.StratagemMacro.cs —— Stratagem Macro Companion 插件版
+// HD2QD.StratagemMacro.cs - Stratagem Macro Companion 插件版
 // 功能：1) 监听 Link.txt 应答 mod 请求  2) 一键呼叫增援（默认小键盘0）
 using System;
 using System.Collections.Generic;
@@ -9,6 +9,22 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Threading;
+
+// ---------- 插件宿主接口（与 HD2 管理器约定一致，置于全局命名空间） ----------
+public interface IHD2QDPlugin
+{
+    string Name { get; }
+    string Description { get; }
+    void Init(IHD2QDPluginHost host);
+    bool Start();
+    void Stop();
+}
+
+public interface IHD2QDPluginHost
+{
+    string this[string key] { get; }
+    void Log(string message);
+}
 
 public class HD2QDStratagemMacro : IHD2QDPlugin
 {

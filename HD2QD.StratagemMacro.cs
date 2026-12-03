@@ -51,8 +51,8 @@ using System.Windows.Threading;
 [assembly: AssemblyTitle("HD2QD.StratagemMacro")]
 [assembly: AssemblyProduct("Stratagem Macro Companion")]
 [assembly: AssemblyDescription("Presses stratagem codes for the StratagemMacro mod")]
-[assembly: AssemblyVersion("0.8.0.0")]
-[assembly: AssemblyFileVersion("0.8.0.0")]
+[assembly: AssemblyVersion("0.7.0.0")]
+[assembly: AssemblyFileVersion("0.7.0.0")]
 
 namespace HD2QD.StratagemMacro
 {
@@ -72,17 +72,9 @@ namespace HD2QD.StratagemMacro
         public static string Summary(string lang) { return Words.Get(lang, "summary"); }
 
         // ---- optional: game overlay -------------------------------------------------------
-        // The official way to get an in-game hotkey (plugin-authors, the "call it up in game" section,
-        // Quick Deploy 0.26.0+): the plugin only declares the key, the manager registers it with
-        // RegisterHotKey itself (taken only while helldivers2.exe runs, nothing is injected into the game),
-        // and on a press it calls Open() and lifts this plugin's tab above the game. Pressing it again
-        // hides the tab and hands the keyboard back to the game.
-        // Installing our own hook is explicitly forbidden by the guide: the same key would be registered
-        // twice, and anti-cheat may block low-level hooks.
-        // Key names follow the HD2 Mod Setting GUI: lower case, the numeric pad written "numpad 0" with a
-        // space, optional ctrl+/shift+/alt+ prefixes. The player can change or clear it on the card; this
-        // value is only the default.
-        public const string OverlayKey = "numpad 0";
+        // A companion runs in the background and needs no in-game window of its own, so it declares no
+        // default hotkey; the player may still set one on the card if they want to peek at the log in game.
+        public const string OverlayKey = "";
 
         // ---- optional: command line -------------------------------------------------------
         // Replaces the old --selftest / --parse flags. Each row is [name, description].
@@ -109,10 +101,6 @@ namespace HD2QD.StratagemMacro
                 if (!string.IsNullOrEmpty(linkPath)) output.WriteLine("  link:   " + linkPath);
                 if (!string.IsNullOrEmpty(statusPath)) output.WriteLine("  status: " + statusPath);
                 if (!string.IsNullOrEmpty(keysPath)) output.WriteLine("  keys:   " + keysPath);
-                RefreshHotkeySettings();
-                output.WriteLine("  hotkey: " + (string.IsNullOrEmpty(OverlayKey) ? "(none)" : OverlayKey)
-                    + "  enabled=" + hkEnabled + "  autoHide=" + hkAutoHide
-                    + "  hold=" + hkHold + "ms  gap=" + hkGap + "ms");
             }
             return 0;
         }
@@ -129,289 +117,41 @@ namespace HD2QD.StratagemMacro
         }
 
         // ---- window: Open -----------------------------------------------------------------
-        // Three callers: the card's "open" button, the manager restoring the tab at startup, and (0.26.0+)
-        // the OverlayKey press. The order the manager uses on a hotkey press is what makes an in-game
-        // trigger work here: it calls Open FIRST and only then lifts the tab above the game and takes the
-        // keyboard. So the reinforcement code is sent synchronously inside Open, while the game is still
-        // the foreground window - moving that to a background thread would fire after the manager has
-        // taken the focus, and the keys would land in the manager's window instead of in the game.
+        // The card's "open" button, and a restore of the tab if the manager re-opens it at startup.
         static Action showTab;
-        static Action closeTab;
 
         public static void Open(Window owner, Dictionary<string, object> host)
         {
+            if (showTab != null) { showTab(); return; }   // already open: just switch to it
             Prepare(host);
             EnsureWorker(host);
+
             string lang = Lang(host);
-
-            // A hotkey call-up is the only time the game is in front when Open runs, so this doubles as
-            // the discriminator: opening the card with the mouse never fires the code by accident.
-            bool fired = TryCallReinforcement(host, lang);
-
-            if (showTab != null)
-            {
-                showTab();
-                if (fired && hkAutoHide) HideTabSoon();
-                return;   // already open: just switch to it
-            }
-
             FrameworkElement content = MakeContent(host);
 
             if (host.TryGetValue("tab", out var t)
                 && t is Func<string, FrameworkElement, Action, Dictionary<string, object>> tab)
             {
                 var handle = tab(Title(lang), content, OnTabClosed);
-                if (handle != null)
-                {
-                    if (handle.TryGetValue("show", out var show)) showTab = show as Action;
-                    if (handle.TryGetValue("close", out var cls)) closeTab = cls as Action;
-                }
-                if (fired && hkAutoHide) HideTabSoon();
+                showTab = handle != null && handle.TryGetValue("show", out var show) ? show as Action : null;
                 return;
             }
             // A manager before 0.25.0 has no tabs: use its window frame.
             if (host.TryGetValue("window", out var w)
                 && w is Func<string, FrameworkElement, Window> window)
             {
-                var win = window(Title(lang), content);
-                win.Show();
-                if (fired && hkAutoHide)
-                {
-                    var d = dispatcher;
-                    if (d != null)
-                        d.BeginInvoke(DispatcherPriority.Input, new Action(delegate { try { win.Close(); } catch { } }));
-                }
+                window(Title(lang), content).Show();
             }
-        }
-
-        // Close the tab after Open has returned, so the manager's own "lift above the game" step still
-        // runs first; closing from inside Open would fight it.
-        static void HideTabSoon()
-        {
-            var close = closeTab;
-            var d = dispatcher;
-            if (close == null || d == null) return;
-            d.BeginInvoke(DispatcherPriority.Input, new Action(delegate { try { close(); } catch { } }));
         }
 
         static void OnTabClosed()
         {
             showTab = null;
-            closeTab = null;
             // The log panel is gone; keep the watcher running (Start raised it for the whole session),
             // so only the reference is dropped here.
             logBox = null;
             dispatcher = null;
             if (statusTimer != null) { statusTimer.Stop(); statusTimer = null; }
-        }
-
-        // ---- 一键呼叫增援 ---------------------------------------------------------------
-        // Ctrl held from the first direction key to the last, exactly the way Helldivers 2 reads a
-        // stratagem: up, down, right, left, up. The direction keys are NOT hard-coded: they are read back
-        // from StratagemMacro-Keys.txt, the file this companion writes from the game's own
-        // input_settings.config, so whatever the player bound in the game is what gets pressed.
-        // It is fired by the manager's OverlayKey (see above), which is the sanctioned hotkey route.
-        static int hkBusy;
-        static int hkFired;
-
-        const string SettingsName = "StratagemMacro.settings.txt";
-        static long hkSettingsStamp = long.MinValue;
-        static bool hkEnabled = true, hkAutoHide;
-        static int hkHold = 30, hkGap = 25;
-
-        // Sends the reinforcement code when this Open came from the in-game hotkey: only while the game is
-        // the foreground window, and never twice at once (an overlapping run would leave Ctrl stuck down).
-        static bool TryCallReinforcement(Dictionary<string, object> host, string lang)
-        {
-            RefreshHotkeySettings();
-            if (!hkEnabled) return false;
-            if (!Keys.GameInFront()) return false;
-            if (Interlocked.CompareExchange(ref hkBusy, 1, 0) != 0) return false;
-            try
-            {
-                string problem = CallReinforcement();
-                hkFired++;
-                Post(host, problem == null
-                    ? Words.Get(lang, "fired") + " (" + hkFired + ")"
-                    : Words.Get(lang, "fire_failed") + problem);
-                return true;
-            }
-            catch (Exception e)
-            {
-                Post(host, Words.Get(lang, "fire_failed") + e.Message);
-                return true;
-            }
-            finally { Interlocked.Exchange(ref hkBusy, 0); }
-        }
-
-        // The sequence itself, on the caller's (UI) thread: a handful of SendInput calls and ~200 ms of
-        // waits, short enough that the manager's window does not visibly stall, and synchronous so it
-        // finishes before the manager lifts the tab over the game and takes the keyboard.
-        static string CallReinforcement()
-        {
-            var bind = new Dictionary<string, int>(StringComparer.Ordinal)
-            {
-                { "start", 162 },   // left ctrl
-                { "up", 87 },       // w
-                { "down", 83 },     // s
-                { "left", 65 },     // a
-                { "right", 68 },    // d
-            };
-            ReadBindings(bind);
-            int hold = hkHold < 1 ? 1 : hkHold;
-            int gap = hkGap < 0 ? 0 : hkGap;
-            int start = bind["start"];
-            int[] code = { bind["up"], bind["down"], bind["right"], bind["left"], bind["up"] };
-
-            if (!SendVk(start, true, false)) return "input_refused";
-            try
-            {
-                foreach (int vk in code)
-                {
-                    if (!Keys.GameInFront()) return "not_in_front";
-                    if (!SendVk(vk, true, true)) return "input_refused";
-                    Thread.Sleep(hold);
-                    if (!SendVk(vk, false, true)) return "input_refused";
-                    Thread.Sleep(gap);
-                }
-                return null;
-            }
-            finally { SendVk(start, false, false); }
-        }
-
-        static bool SendVk(int vk, bool down, bool extended)
-        {
-            var step = new Step { Mouse = false, Vk = vk, Down = down, WaitMs = 0, Extended = extended };
-            return Keys.Send(step, down, false);
-        }
-
-        // The game's real bindings, from the keys file this companion writes (see CheckKeys). Its lines are
-        //   key <action> <trigger> <seconds> <device> <input name>
-        // A gamepad-only or mouse-only binding is skipped, so the keyboard default stays in force.
-        static void ReadBindings(Dictionary<string, int> into)
-        {
-            if (string.IsNullOrEmpty(keysPath)) return;
-            string text = ReadShared(keysPath);
-            if (string.IsNullOrEmpty(text)) return;
-            foreach (string raw in text.Split('\n'))
-            {
-                string line = raw.Trim();
-                if (!line.StartsWith("key ", StringComparison.Ordinal)) continue;
-                string[] p = line.Split(' ');
-                if (p.Length < 6) continue;
-                if (p[4] != "Keyboard") continue;
-                string name = line.Substring(("key " + p[1] + " " + p[2] + " " + p[3] + " " + p[4]).Length).Trim();
-                int vk = NameToVk(name);
-                if (vk > 0 && into.ContainsKey(p[1].ToLowerInvariant())) into[p[1].ToLowerInvariant()] = vk;
-            }
-        }
-
-        // Key names as the game writes them. No System.Windows.Forms reference: the manager compiles this
-        // against PresentationCore only, so virtual-key codes stay plain numbers.
-        static int NameToVk(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return 0;
-            string n = name.Trim().ToLowerInvariant();
-            if (n.Length == 1)
-            {
-                char c = n[0];
-                if (c >= 'a' && c <= 'z') return c - 'a' + 0x41;
-                if (c >= '0' && c <= '9') return c - '0' + 0x30;
-            }
-            switch (n)
-            {
-                case "up": return 38;
-                case "down": return 40;
-                case "left": return 37;
-                case "right": return 39;
-                case "left ctrl": case "lctrl": return 162;
-                case "right ctrl": case "rctrl": return 163;
-                case "left shift": case "lshift": return 160;
-                case "right shift": case "rshift": return 161;
-                case "left alt": case "lalt": return 164;
-                case "right alt": case "ralt": return 165;
-                case "space": return 32;
-                case "enter": case "return": return 13;
-                case "tab": return 9;
-                case "esc": case "escape": return 27;
-                case "backspace": return 8;
-                case "delete": case "del": return 46;
-                case "insert": return 45;
-                case "home": return 36;
-                case "end": return 35;
-                case "page up": case "pageup": return 33;
-                case "page down": case "pagedown": return 34;
-                case "caps lock": case "capslock": return 20;
-                case "backtick": return 192;
-                case "minus": return 189;
-                case "equal": return 187;
-                case "comma": return 188;
-                case "period": return 190;
-                case "slash": return 191;
-            }
-            if (n.StartsWith("numpad ") && n.Length == 8)
-            {
-                char d = n[7];
-                if (d >= '0' && d <= '9') return 0x60 + (d - '0');
-            }
-            if (n.Length >= 2 && n.Length <= 3 && (n[0] == 'f' || n[0] == 'F'))
-            {
-                int k;
-                if (int.TryParse(n.Substring(1), NumberStyles.None, CultureInfo.InvariantCulture, out k)
-                    && k >= 1 && k <= 24) return 0x6F + k;
-            }
-            return 0;
-        }
-
-        // Optional tweaks, read from the manager's settings folder (host["home"]), one key=value per line.
-        // The manager offers no config keys of its own, so the plugin keeps its own small file here:
-        //   hotkeyEnabled=1        0 = the hotkey only opens the panel, it does not send a code
-        //   hotkeyHide=0           1 = fold the panel back up at once after sending
-        //   keyHoldMs=30           how long each direction key stays down
-        //   keyGapMs=25            pause between direction keys
-        static void RefreshHotkeySettings()
-        {
-            Dictionary<string, object> h = saved;
-            if (h == null) return;
-            string home = h.TryGetValue("home", out var v) ? v as string : null;
-            if (string.IsNullOrEmpty(home)) return;
-            string path = Path.Combine(home, SettingsName);
-            long stamp;
-            try { stamp = File.Exists(path) ? File.GetLastWriteTimeUtc(path).Ticks : 0; }
-            catch (IOException) { return; }
-            catch (UnauthorizedAccessException) { return; }
-            catch (ArgumentException) { return; }
-            if (stamp == hkSettingsStamp) return;
-            hkSettingsStamp = stamp;
-            hkEnabled = true; hkAutoHide = false; hkHold = 30; hkGap = 25;
-            if (stamp == 0) return;
-            string text = ReadShared(path);
-            if (text == null) return;
-            foreach (string raw in text.Split('\n'))
-            {
-                string line = raw.Trim();
-                int eq = line.IndexOf('=');
-                if (eq <= 0) continue;
-                string key = line.Substring(0, eq).Trim().ToLowerInvariant();
-                string val = line.Substring(eq + 1).Trim();
-                int num;
-                bool yes = val == "1" || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
-                switch (key)
-                {
-                    case "hotkeyenabled":
-                        hkEnabled = val != "0" && !string.Equals(val, "false", StringComparison.OrdinalIgnoreCase);
-                        break;
-                    case "hotkeyhide": hkAutoHide = yes; break;
-                    case "keyholdms":
-                        if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out num)
-                            && num >= 1 && num <= 500) hkHold = num;
-                        break;
-                    case "keygapms":
-                        if (int.TryParse(val, NumberStyles.Integer, CultureInfo.InvariantCulture, out num)
-                            && num >= 0 && num <= 500) hkGap = num;
-                        break;
-                }
-            }
         }
 
         // A one-line state for the panel: running/watching, or why it is not. Names the folder so a wrong
@@ -464,16 +204,6 @@ namespace HD2QD.StratagemMacro
             };
             panel.Children.Add(stateLine);
 
-            var hotkey = new TextBlock
-            {
-                Text = HotkeyNote(lang),
-                FontSize = 13,
-                TextWrapping = TextWrapping.Wrap,
-                Margin = new Thickness(0, 0, 0, 10),
-                Foreground = Brush(host, "Yellow"),
-            };
-            panel.Children.Add(hotkey);
-
             // Refresh the state line every second so the player can see, without opening a terminal,
             // whether the companion is actually watching and which folder it watches (this is what the
             // mod reads back; if this line says "not running" the mod's "Companion is not running" is
@@ -513,37 +243,6 @@ namespace HD2QD.StratagemMacro
             return new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         }
 
-        // Quick Deploy 0.26.0 is the first manager that reads OverlayKey. Older builds still work, they
-        // just have no in-game hotkey: the player opens the tab from the card instead.
-        static bool ManagerHasOverlay(Dictionary<string, object> host)
-        {
-            string v = null;
-            if (host != null) { object o; if (host.TryGetValue("version", out o)) v = o as string; }
-            if (string.IsNullOrEmpty(v)) return false;   // no version key at all: an older manager
-            string[] p = v.Trim().Split('.');
-            int major = 0, minor = 0;
-            if (p.Length > 0) int.TryParse(p[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out major);
-            if (p.Length > 1) int.TryParse(p[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out minor);
-            return major > 0 || minor >= 26;
-        }
-
-        static string ManagerVersion(Dictionary<string, object> host)
-        {
-            if (host == null) return "";
-            object o;
-            string v = host.TryGetValue("version", out o) ? o as string : null;
-            return string.IsNullOrEmpty(v) ? "?" : v;
-        }
-
-        static string HotkeyNote(string lang)
-        {
-            Dictionary<string, object> h = saved;
-            if (!ManagerHasOverlay(h))
-                return Words.Get(lang, "hotkey_old") + ManagerVersion(h) + Words.Get(lang, "hotkey_old2");
-            if (string.IsNullOrEmpty(OverlayKey)) return Words.Get(lang, "hotkey_none");
-            return Words.Get(lang, "hotkey") + ": " + OverlayKey + ". " + Words.Get(lang, "hotkey_body");
-        }
-
         static Brush Brush(Dictionary<string, object> host, string key)
         {
             try
@@ -556,7 +255,7 @@ namespace HD2QD.StratagemMacro
         }
 
         // ---- shared host / paths ----------------------------------------------------------
-        const string Version = "0.8.0";
+        const string Version = "0.7.0";
         const string LinkName = "StratagemMacro-Link.txt";
         const string StatusName = "StratagemMacro-Companion.txt";
         const string KeysName = "StratagemMacro-Keys.txt";
@@ -577,6 +276,11 @@ namespace HD2QD.StratagemMacro
             // host["data"] is the game's INSTALL folder (…\steamapps\common\Helldivers 2\data) - it is
             // NOT where the mod talks, so it must never be used as the watch folder here.
             string appdata = host.TryGetValue("appdata", out var a) ? a as string : null;
+            string dir = host.TryGetValue("data", out var d) ? d as string : null;
+            if (string.IsNullOrEmpty(dir) && !string.IsNullOrEmpty(appdata))
+                dir = Path.Combine(appdata, "Arrowhead", "Helldivers2");
+            if (string.IsNullOrEmpty(dir)) dir = appdata;
+            if (string.IsNullOrEmpty(dir)) return;
             if (string.IsNullOrEmpty(appdata))
                 appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
             if (string.IsNullOrEmpty(appdata)) return;
@@ -1024,13 +728,6 @@ namespace HD2QD.StratagemMacro
                     { "steam_unusable", "Steam's folder unusable" },
                     { "keys_none", "the game's stratagem keys: not known" },
                     { "keys_head", "the game's stratagem keys" },
-                    { "fired", "one-key reinforcement sent" },
-                    { "fire_failed", "reinforcement not sent: " },
-                    { "hotkey", "In-game hotkey" },
-                    { "hotkey_body", "Press it in the game to call the reinforcement code (Ctrl + up + down + right + left + up). The manager lifts this panel above the game; press the key again to fold it back and hand the keyboard to the game. The game needs borderless window mode. Set, change or clear the key on the plugin card." },
-                    { "hotkey_none", "No in-game hotkey is set: set one on the plugin card to call the reinforcement code from inside the game." },
-                    { "hotkey_old", "The in-game hotkey needs Quick Deploy 0.26.0 or newer; this manager is " },
-                    { "hotkey_old2", "." },
                 }
             },
             {
@@ -1053,13 +750,6 @@ namespace HD2QD.StratagemMacro
                     { "steam_unusable", "Steam 目录不可用" },
                     { "keys_none", "游戏的战术菜单按键：未知" },
                     { "keys_head", "游戏的战术菜单按键" },
-                    { "fired", "一键呼叫增援：已发送" },
-                    { "fire_failed", "一键呼叫增援未执行：" },
-                    { "hotkey", "游戏内快捷键" },
-                    { "hotkey_body", "在游戏中按下它即可呼叫增援（按住 Ctrl，依次 上 下 右 左 上）。管理器会把本面板呼出到游戏画面上方；再按一次收起面板，键盘交还游戏。游戏需使用无边框窗口模式。按键可在插件卡片上设置、更改或清除。" },
-                    { "hotkey_none", "尚未设置游戏内快捷键：请在插件卡片上设置一个，即可在游戏中直接呼叫增援。" },
-                    { "hotkey_old", "游戏内快捷键需要 Quick Deploy 0.26.0 或更新版本；当前管理器为 " },
-                    { "hotkey_old2", "。" },
                 }
             },
         };

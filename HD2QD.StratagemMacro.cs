@@ -1,47 +1,19 @@
 // StratagemMacro companion, reworked as a HD2 Mod Quick Deploy plugin.
 //
-// The original file was a standalone console program (StratagemMacroCompanion.exe) that watches the
-// StratagemMacro link file written by the in-game mod, presses those keys with SendInput while the game's
-// window is in front, and reports back through a status file and a keys file. This build keeps that whole
-// behaviour but wraps it in the Plugin form required by the plugin authoring guide
-// (docs/plugin-authors.zh-CN.md): a .NET Framework 4.8 class library named HD2QD.StratagemMacro.dll, with
-// exactly one public type named Plugin, the required Api / Kind / Title / Summary members, a "window" card
-// opened through the manager's tab or window host, and all blocking work (file watching, the registry read
-// of the game's key bindings) moved to a background thread so the manager's window is never blocked.
-//
-// What changed for the plugin contract:
-//   * public const int Api = 2; and public const string Kind = "window"; (read before any plugin code runs).
-//   * Title(lang) / Summary(lang) return the manager's wording; every visible string goes through Words,
-//     which looks up the manager's BCP 47 tag, then its language part, then English. Only English is
-//     required; the Chinese texts below mirror what would, in a full build, live in Lang/en.json and
-//     Lang/zh-CN.json embedded resources.
-//   * The folder to watch is no longer a --dir argument: it comes from host["appdata"] (the player's Roaming
-//     AppData, where Arrowhead\Helldivers2 lives), exactly where the mod writes its files.
-//   * The console loop's Main became Start + Open. Start brings the watcher up once when the manager's
-//     window starts; Open shows the live log as a tab (or a manager-framed window) for the player to read.
-//     The console --selftest and --parse flags became a registered command line (Commands / Run), which
-//     prints into the output writer the manager hands it.
-//   * Nothing is written to the console; status lines go to the manager's status bar (host["foot"]) and to
-//     the plugin's own log panel. Dialogues, when needed, use host["ask"] / host["tell"].
-//   * The process/memory rules are unchanged: it still reads and writes only the three link/status/keys
-//     files and the game's input_settings.config, and never touches the game process.
+// Updated to companion 0.7.2 behavior:
+//   * Request.Problem / refused bad_request
+//   * NoCallKey: Windows/menu/sleep/browser/volume/media/launch keys refused
+//   * 8192-byte link file limit
+//   * cancel and keys requests are done even when late; stale applies only to calls
+//   * repress release wait capped at 100 ms
+//   * link file time/length polling during waits so cancel/supersede still stops keys
+//   * input_settings.config empty/half-written retry logic
 //
 // Build as a class library (the manager loads HD2QD.StratagemMacro.dll):
 //   csc /nologo /optimize /target:library /out:HD2QD.StratagemMacro.dll
 //       /reference:PresentationCore.dll /reference:PresentationFramework.dll /reference:WindowsBase.dll
-//       StratagemMacroPlugin.cs
+//       HD2QD.StratagemMacro.cs
 // Add it in the manager's "plugins" page (the puzzle button by the gear) or with: hd2qd plugin-add <file>
-//
-// Synced to StratagemMacroCompanion 0.7.2. The protocol model and the watcher now carry what the standalone
-// companion added since 0.7.0: a whole request that breaks a rule is answered refused bad_request instead of
-// being ignored (Request.Problem); a link file over 8192 bytes is no request at all; keys no stratagem can use
-// (the Windows and menu keys, sleep, and the browser, volume, media and launch keys) are refused; a held key
-// carrying the repress flag is released for at most 100 ms before being pressed again; a cancel or a keys
-// request is done however late it is seen; an unknown flag that is not printable is reported by its number; and
-// the watcher re-reads the link file on a timer whenever its last write time or length changes, in case the
-// file watcher misses an event. The console-only pieces of the standalone build (QuickEdit, the Ctrl+C /
-// Ctrl+Break handler, --dir / --game / --input and the buffered Say) do not apply to a plugin window and are
-// deliberately not carried over; the version is still passed explicitly into Link.Status and GameKeys.Describe.
 
 using System;
 using System.Collections.Generic;
@@ -71,31 +43,21 @@ namespace HD2QD.StratagemMacro
     public class Plugin
     {
         // ---- required members -------------------------------------------------------------
-        // Interface version. Must be a compile-time constant: the manager reads it before running any
-        // plugin code.
         public const int Api = 2;
-
-        // This plugin draws its own interface, opened from a card: a window.
         public const string Kind = "window";
 
         public static string Title(string lang) { return Words.Get(lang, "title"); }
-
         public static string Summary(string lang) { return Words.Get(lang, "summary"); }
 
-        // ---- optional: game overlay -------------------------------------------------------
-        // A companion runs in the background and needs no in-game window of its own, so it declares no
-        // default hotkey; the player may still set one on the card if they want to peek at the log in game.
+        // A companion runs in the background and needs no in-game window of its own.
         public const string OverlayKey = "";
 
         // ---- optional: command line -------------------------------------------------------
-        // Replaces the old --selftest / --parse flags. Each row is [name, description].
         public static readonly string[][] Commands =
         {
             new[] { "stratagem-companion", "Report the companion's state, or check the link protocol (--selftest / --parse <file>)" },
         };
 
-        // Runs a registered command. 0 done, 1 refused, 2 bad usage. An exception the manager catches is
-        // treated as refused.
         public static int Run(string command, string[] args, TextWriter output, Dictionary<string, object> host)
         {
             if (command != "stratagem-companion") return 2;
@@ -117,23 +79,19 @@ namespace HD2QD.StratagemMacro
         }
 
         // ---- optional: background start ---------------------------------------------------
-        // Brought up once when the manager's window starts, so the companion presses codes without the
-        // player ever opening the log. Returns true so the manager re-reads status (it shows the card).
         public static bool Start(Dictionary<string, object> host)
         {
             Prepare(host);
             EnsureWorker(host);
-            // Return true so the manager re-reads status and shows this card running.
             return true;
         }
 
         // ---- window: Open -----------------------------------------------------------------
-        // The card's "open" button, and a restore of the tab if the manager re-opens it at startup.
         static Action showTab;
 
         public static void Open(Window owner, Dictionary<string, object> host)
         {
-            if (showTab != null) { showTab(); return; }   // already open: just switch to it
+            if (showTab != null) { showTab(); return; }
             Prepare(host);
             EnsureWorker(host);
 
@@ -147,7 +105,6 @@ namespace HD2QD.StratagemMacro
                 showTab = handle != null && handle.TryGetValue("show", out var show) ? show as Action : null;
                 return;
             }
-            // A manager before 0.25.0 has no tabs: use its window frame.
             if (host.TryGetValue("window", out var w)
                 && w is Func<string, FrameworkElement, Window> window)
             {
@@ -158,15 +115,11 @@ namespace HD2QD.StratagemMacro
         static void OnTabClosed()
         {
             showTab = null;
-            // The log panel is gone; keep the watcher running (Start raised it for the whole session),
-            // so only the reference is dropped here.
             logBox = null;
             dispatcher = null;
             if (statusTimer != null) { statusTimer.Stop(); statusTimer = null; }
         }
 
-        // A one-line state for the panel: running/watching, or why it is not. Names the folder so a wrong
-        // appdata or a game that has not been started once shows up plainly.
         static string StatusLine(string lang)
         {
             bool alive = worker != null && worker.IsAlive;
@@ -215,10 +168,6 @@ namespace HD2QD.StratagemMacro
             };
             panel.Children.Add(stateLine);
 
-            // Refresh the state line every second so the player can see, without opening a terminal,
-            // whether the companion is actually watching and which folder it watches (this is what the
-            // mod reads back; if this line says "not running" the mod's "Companion is not running" is
-            // explained by the folder/path shown here).
             statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             statusTimer.Tick += delegate { if (stateLine != null) stateLine.Text = StatusLine(lang); };
             statusTimer.Start();
@@ -276,16 +225,12 @@ namespace HD2QD.StratagemMacro
         static bool pathsReady;
         static Dictionary<string, object> saved;
 
-        // Resolves the folder from the manager's host. Called on the UI thread; cheap.
         static void Prepare(Dictionary<string, object> host)
         {
             if (host == null) return;
             saved = host;
             if (pathsReady) return;
-            // The mod writes its link / status / keys files ONLY to %APPDATA%\Arrowhead\Helldivers2
-            // (the Roaming AppData), exactly where the original StratagemMacroCompanion.exe watched.
-            // host["data"] is the game's INSTALL folder (…\steamapps\common\Helldivers 2\data) - it is
-            // NOT where the mod talks, so it must never be used as the watch folder here.
+
             string appdata = host.TryGetValue("appdata", out var a) ? a as string : null;
             if (string.IsNullOrEmpty(appdata))
                 appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
@@ -311,8 +256,6 @@ namespace HD2QD.StratagemMacro
         {
             lock (gate)
             {
-                // A thread that has already died must be replaceable, or a crash in the watcher would
-                // leave the card saying "running" forever while nothing actually watches.
                 if (worker != null && worker.IsAlive) return;
                 worker = null;
                 if (!pathsReady)
@@ -331,13 +274,6 @@ namespace HD2QD.StratagemMacro
             }
         }
 
-        // One companion per folder (the mod's build may run its own on another folder).
-        static string folderKey;
-
-        // The watcher thread's entry. Any unexpected throw is reported into the log and the manager's
-        // status bar (and the thread handle is cleared so a retry can happen) instead of dying in silence
-        // the way a background thread does - a silent death is exactly what makes the mod say
-        // "Companion is not running".
         static void GuardedWatcher(Dictionary<string, object> host)
         {
             try
@@ -388,8 +324,7 @@ namespace HD2QD.StratagemMacro
 
                         while (!quitting)
                         {
-                            // The watcher wakes it at once; the timeout only covers a missed event, the file read then
-                            // only when its time or length changed since it was read last.
+                            // The watcher wakes it at once; the timeout covers a missed event.
                             bool woken = Changed.WaitOne(500);
                             linkTouched = false;
                             if (!woken && !LinkChanged()) continue;
@@ -411,6 +346,9 @@ namespace HD2QD.StratagemMacro
 
         // request handling --------------------------------------------------------------
         const double StaleSeconds = 2.0;
+        const int ReleaseMs = 100;
+        const int StampEveryMs = 50;
+
         static string lastSeq = "";
         static volatile bool linkTouched;
         static volatile bool quitting;
@@ -422,11 +360,11 @@ namespace HD2QD.StratagemMacro
         {
             if (request.Problem != null)
             {
-                // (answered at once: the mod would wait for nothing until its time ran out)
                 Finish(host, lang, request, "refused bad_request", "not run, a bad request: " + request.Problem);
                 return;
             }
-            // (a cancel and a keys request press nothing: done however late they were seen)
+
+            // A cancel and a keys request press nothing: done however late they were seen.
             if (request.Cancel)
             {
                 Finish(host, lang, request, "done 0", Words.Get(lang, "done"));
@@ -438,6 +376,7 @@ namespace HD2QD.StratagemMacro
                 WriteStatus(host, lang, request.Seq, "done 0");
                 return;
             }
+
             double age = (DateTime.UtcNow - SafeWriteTime(linkPath)).TotalSeconds;
             if (age > StaleSeconds)
             {
@@ -470,9 +409,8 @@ namespace HD2QD.StratagemMacro
                     if (outcome != null) return outcome;
                     if (step.Down && step.Repress && Keys.Held(step.Vk) && !pressed.Exists(s => s.Vk == step.Vk))
                     {
-                        // The player holds this key (W while walking): released first, so the press is new (the release
-                        // only has to be seen by the game: a few frames, not the step's whole wait, which the mod's
-                        // time for the call leaves out).
+                        // The player holds this key: release it first, so the press is new. The release
+                        // only has to be seen by the game; the wait is at most 100 ms.
                         if (!Keys.Send(step, false, request.ScanCodesOnly)) return "failed input_refused";
                         outcome = Wait(Math.Max(16, Math.Min(step.WaitMs, ReleaseMs)));
                         if (outcome != null) return outcome;
@@ -508,18 +446,14 @@ namespace HD2QD.StratagemMacro
             return null;
         }
 
-        // A key the player holds, released before a step presses it again: this long at most. While keys go in, the
-        // link file is looked at this often besides the watcher.
-        const int ReleaseMs = 100, StampEveryMs = 50;
-
         static string Wait(int ms)
         {
             var clock = Stopwatch.StartNew();
             long stampAt = StampEveryMs;
             while (clock.ElapsedMilliseconds < ms)
             {
-                // (the watcher may miss a change: the link file's time and length looked at now and then too, so a
-                // cancel or a newer request still stops the keys)
+                // The watcher may miss a change: look at the link file's time and length now and then
+                // too, so a cancel or a newer request still stops the keys.
                 if (clock.ElapsedMilliseconds >= stampAt)
                 {
                     stampAt += StampEveryMs;
@@ -535,7 +469,8 @@ namespace HD2QD.StratagemMacro
         static void Finish(Dictionary<string, object> host, string lang, Request request, string result, string line)
         {
             WriteStatus(host, lang, request.Seq, result);
-            string label = request.Keys ? "keys" : request.Cancel ? "cancel" : "call " + request.Name;
+            string label = request.Keys ? "keys" : request.Cancel ? "cancel"
+                : request.Name.Length > 0 ? "call " + request.Name : "request " + request.Seq;
             Post(host, label + ": " + line);
         }
 
@@ -565,11 +500,12 @@ namespace HD2QD.StratagemMacro
             }
             string seen = (path ?? "?" + why) + "|" + there + "|" + time + "|" + folderThere;
             if (seen == keysSeen) return;
+
             string text = null;
             if (there)
             {
                 text = ReadShared(path);
-                // (empty: the game rewriting it now; read once more a moment later, else at the next request)
+                // Empty: the game is rewriting it now; read once more a moment later.
                 if (text != null && text.Trim().Length == 0)
                 {
                     Thread.Sleep(150);
@@ -577,11 +513,12 @@ namespace HD2QD.StratagemMacro
                 }
                 if (text == null || text.Trim().Length == 0) return;
             }
+
             string keys = GameKeys.Describe(Version, text, folderThere, why);
             if (there && keys.Contains("\nfrom none\n"))
             {
-                // (the game may be writing it: read once more a moment later; still unreadable, read again at the
-                // next request)
+                // The game may be writing it: read once more a moment later; still unreadable,
+                // read again at the next request.
                 Thread.Sleep(150);
                 text = ReadShared(path);
                 if (text == null) return;
@@ -590,7 +527,6 @@ namespace HD2QD.StratagemMacro
             }
             if (keys != keysWritten)
             {
-                // (not written: tried again at the next look, the input file changed or not)
                 if (!WriteText(keysPath, keys)) return;
                 keysWritten = keys;
                 Post(host, GameKeys.Summary(lang, keys));
@@ -638,9 +574,34 @@ namespace HD2QD.StratagemMacro
             catch (UnauthorizedAccessException) { return null; }
         }
 
+        // The link file's write time and length when it was read last.
+        static long readTime, readLength = -2;
+
+        static void Stamp(out long time, out long length)
+        {
+            time = 0;
+            length = -1;
+            try
+            {
+                var info = new FileInfo(linkPath);
+                if (!info.Exists) return;
+                time = info.LastWriteTimeUtc.Ticks;
+                length = info.Length;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        static bool LinkChanged()
+        {
+            long time, length;
+            Stamp(out time, out length);
+            return time != readTime || length != readLength;
+        }
+
         static Request ReadRequest()
         {
-            // (its time and length taken first: a change while it is read shows at the next look)
+            // Its time and length taken first: a change while it is read shows at the next look.
             Stamp(out readTime, out readLength);
             string text = null;
             for (int attempt = 0; attempt < 5 && text == null; attempt++)
@@ -651,7 +612,7 @@ namespace HD2QD.StratagemMacro
                         FileShare.ReadWrite | FileShare.Delete))
                     using (var reader = new StreamReader(stream, Bytes))
                     {
-                        // (a request's longest and one byte more: Parse refuses a longer file)
+                        // A request's longest and one byte more: Parse refuses a longer file.
                         var buffer = new char[Link.MaxBytes + 1];
                         text = new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length));
                     }
@@ -664,7 +625,7 @@ namespace HD2QD.StratagemMacro
             string why;
             bool incomplete;
             Request request = Link.Parse(text, out why, out incomplete);
-            // (not read, or caught while it was being written: read again at the next look, changed or not)
+            // Not read, or caught while it was being written: read again at the next look.
             if (text == null || (incomplete && text.Length > 0)) readLength = -2;
             if (request == null && !incomplete && why != lastProblem)
             {
@@ -681,42 +642,15 @@ namespace HD2QD.StratagemMacro
             catch (UnauthorizedAccessException) { return DateTime.MinValue; }
         }
 
-        // The link file's time and length as they were when it was read last (readLength -2: read it again at the
-        // next look).
-        static long readTime, readLength = -2;
-
-        // The link file's write time and length now (0 and -1: not there, or not to be looked at now).
-        static void Stamp(out long time, out long length)
-        {
-            time = 0;
-            length = -1;
-            try
-            {
-                var info = new FileInfo(linkPath);
-                if (!info.Exists) return;
-                time = info.LastWriteTimeUtc.Ticks;
-                length = info.Length;
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-
-        // Whether the link file's time or length changed since it was read last (the fallback reads it only then).
-        static bool LinkChanged()
-        {
-            long time, length;
-            Stamp(out time, out length);
-            return time != readTime || length != readLength;
-        }
-
         static int ParseFile(TextWriter output, string path)
         {
             string why;
             bool incomplete;
             Request request = Link.Parse(File.ReadAllText(path, Bytes), out why, out incomplete);
-            if (request == null)
+            if (request == null || request.Problem != null)
             {
-                output.WriteLine("bad: " + why + (incomplete ? " (incomplete)" : ""));
+                output.WriteLine("bad: " + why
+                    + (incomplete ? " (incomplete)" : request != null ? " (refused bad_request)" : ""));
                 return 1;
             }
             var keys = new StringBuilder();
@@ -774,9 +708,6 @@ namespace HD2QD.StratagemMacro
     }
 
     // ---- wording, in the manager's language ---------------------------------------------
-    // In a full plugin each language is its own embedded resource (Lang/en.json, Lang/zh-CN.json) read by a
-    // Words loader. Kept inline here so the single source file is self-contained; the lookup order is the
-    // manager's: full tag, then language part, then English.
     static class Words
     {
         static readonly Dictionary<string, Dictionary<string, string>> Langs =
@@ -841,7 +772,7 @@ namespace HD2QD.StratagemMacro
         }
     }
 
-    // ---- protocol model (unchanged) ------------------------------------------------------
+    // ---- protocol model (0.7.2) ----------------------------------------------------------
     sealed class Step
     {
         public bool Mouse;
@@ -878,6 +809,9 @@ namespace HD2QD.StratagemMacro
 
         static readonly int[] MouseButtons = { 1, 2, 4, 5, 6 };
 
+        // The request in text, or null while it is not whole (its header, seq and end lines): why says what is
+        // wrong; incomplete: the file is being written (no end line yet), so it is read again later. A whole
+        // request that breaks a rule comes back with its Problem (why too): it is refused, never run.
         public static Request Parse(string text, out string why, out bool incomplete)
         {
             why = null;
@@ -958,8 +892,8 @@ namespace HD2QD.StratagemMacro
             return "unknown line";
         }
 
-        // A key no stratagem's keys can be (src/keys.lua names none of them): the Windows and menu keys, sleep, and
-        // the browser, volume, media and launch keys. Never pressed.
+        // A key no stratagem's keys can be: the Windows and menu keys, sleep, and the browser, volume,
+        // media and launch keys. Never pressed.
         static bool NoCallKey(int vk)
         {
             return (vk >= 0x5B && vk <= 0x5D) || vk == 0x5F || (vk >= 0xA6 && vk <= 0xB7);
@@ -1008,7 +942,7 @@ namespace HD2QD.StratagemMacro
         }
     }
 
-    // ---- SJSON reader (unchanged) --------------------------------------------------------
+    // ---- SJSON reader --------------------------------------------------------------------
     sealed class Sjson
     {
         readonly string text;
@@ -1115,7 +1049,7 @@ namespace HD2QD.StratagemMacro
         }
     }
 
-    // ---- the game's key bindings (unchanged logic, version passed in) --------------------
+    // ---- the game's key bindings ---------------------------------------------------------
     static class GameKeys
     {
         public const string Header = "StratagemMacro keys 1";
@@ -1250,7 +1184,7 @@ namespace HD2QD.StratagemMacro
         }
     }
 
-    // ---- Win32 (unchanged) ---------------------------------------------------------------
+    // ---- Win32 ---------------------------------------------------------------------------
     static class Native
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -1357,7 +1291,7 @@ namespace HD2QD.StratagemMacro
         }
     }
 
-    // ---- self test (was --selftest; prints into the manager's output writer) -------------
+    // ---- self test -----------------------------------------------------------------------
     static class SelfTest
     {
         static int failures;
@@ -1368,7 +1302,11 @@ namespace HD2QD.StratagemMacro
             if (!ok) failures++;
         }
 
-        // Whether text is a whole request that breaks a rule: answered refused bad_request, never run.
+        static Request Parse(string text, out string why, out bool incomplete)
+        {
+            return Link.Parse(text, out why, out incomplete);
+        }
+
         static bool Refused(string text)
         {
             string why;
@@ -1377,23 +1315,22 @@ namespace HD2QD.StratagemMacro
             return r != null && r.Problem != null && r.Problem == why && !incomplete;
         }
 
-        // A call of count steps: the first six 1000 ms each, the last lastMs, the others 0 ms.
         static string Steps(int count, int lastMs)
         {
-            var t = new StringBuilder("StratagemMacro link 1\nseq 1 1\ncall X\n");
-            for (int i = 0; i < count; i++) t.Append("step k 87 1 ").Append(i < 6 ? 1000 : i == count - 1 ? lastMs : 0).Append(" -\n");
-            return t.Append("end 1 1\n").ToString();
+            var text = new StringBuilder("StratagemMacro link 1\nseq 1 1\ncall X\n");
+            for (int i = 0; i < count; i++)
+                text.Append("step k 87 1 ").Append(i < 6 ? 1000 : i == count - 1 ? lastMs : 0).Append(" -\n");
+            return text.Append("end 1 1\n").ToString();
         }
 
         public static int Run(TextWriter o)
         {
-            const string ver = "0.7.2";
             string why;
             bool incomplete;
             string good = "StratagemMacro link 1\nseq 1793000000 3\ncall Orbital Laser\nscancode 0\n"
                 + "step k 162 1 50 -\nstep k 87 1 30 r\nstep k 87 0 30 -\nstep k 38 1 30 xr\nstep k 38 0 30 x\n"
                 + "step m 6 1 30 -\nstep m 6 0 30 -\nstep k 162 0 0 -\nend 1793000000 3\n";
-            Request r = Link.Parse(good, out why, out incomplete);
+            Request r = Parse(good, out why, out incomplete);
             Check(o, r != null && r.Problem == null, "a whole request parses" + (why != null ? " (" + why + ")" : ""));
             if (r != null)
             {
@@ -1402,20 +1339,20 @@ namespace HD2QD.StratagemMacro
                 Check(o, r.Steps[1].Repress && !r.Steps[1].Extended && r.Steps[3].Extended && r.Steps[3].Repress, "flags");
                 Check(o, r.Steps[5].Mouse && r.Steps[5].Vk == 6 && r.Steps[5].Down, "a mouse button");
             }
-            r = Link.Parse(good.Replace("\n", "\r\n"), out why, out incomplete);
+            r = Parse(good.Replace("\n", "\r\n"), out why, out incomplete);
             Check(o, r != null && r.Problem == null, "CRLF is read too");
-            r = Link.Parse(good.Substring(0, good.Length - 20), out why, out incomplete);
+            r = Parse(good.Substring(0, good.Length - 20), out why, out incomplete);
             Check(o, r == null && incomplete, "a file being written is incomplete");
-            r = Link.Parse("StratagemMacro link 1\nseq 5 6\ncancel\nend 5 6\n", out why, out incomplete);
+            r = Parse("StratagemMacro link 1\nseq 5 6\ncancel\nend 5 6\n", out why, out incomplete);
             Check(o, r != null && r.Problem == null && r.Cancel && r.Steps.Count == 0, "a cancel");
-            r = Link.Parse("StratagemMacro link 1\nseq 5 7\nkeys\nend 5 7\n", out why, out incomplete);
+            r = Parse("StratagemMacro link 1\nseq 5 7\nkeys\nend 5 7\n", out why, out incomplete);
             Check(o, r != null && r.Problem == null && r.Keys && !r.Cancel && r.Steps.Count == 0,
                 "a keys request (read the game's bindings again)");
-            Check(o, Link.Parse("StratagemMacro link 2\nseq 5 6\ncancel\nend 5 6\n", out why, out incomplete) == null && !incomplete,
+            Check(o, Parse("StratagemMacro link 2\nseq 5 6\ncancel\nend 5 6\n", out why, out incomplete) == null && !incomplete,
                 "another protocol: not answered");
-            Check(o, Link.Parse(good.Replace("seq 1793000000 3", "seq x 3").Replace("end 1793000000 3", "end x 3"), out why, out incomplete) == null
+            Check(o, Parse(good.Replace("seq 1793000000 3", "seq x 3").Replace("end 1793000000 3", "end x 3"), out why, out incomplete) == null
                 && !incomplete, "a bad seq: not answered (no number to answer)");
-            r = Link.Parse(good.Replace("step k 87 1 30 r", "step k 87 1 3000 r"), out why, out incomplete);
+            r = Parse(good.Replace("step k 87 1 30 r", "step k 87 1 3000 r"), out why, out incomplete);
             Check(o, Refused(good.Replace("step k 87 1 30 r", "step k 87 1 3000 r")) && r.Seq == "1793000000 3"
                 && r.Name == "Orbital Laser", "a wait over 1000 ms is refused, the request's number kept to answer it");
             Check(o, Refused(good.Replace("step m 6 1 30 -", "step m 7 1 30 -")), "a mouse button that is none is refused");
@@ -1423,28 +1360,29 @@ namespace HD2QD.StratagemMacro
             Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 91 1 50 -")), "the Windows key is refused");
             Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 173 1 50 -")), "a volume key is refused");
             Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 95 1 50 -")), "the sleep key is refused");
-            r = Link.Parse(good.Replace("step k 162 1 50 -", "step k 90 1 50 -").Replace("step k 87 0 30 -",
+            r = Parse(good.Replace("step k 162 1 50 -", "step k 90 1 50 -").Replace("step k 87 0 30 -",
                 "step k 192 0 30 -"), out why, out incomplete);
             Check(o, r != null && r.Problem == null, "Z and ` are keys a call has");
-            r = Link.Parse(good.Replace("scancode 0\n", "scancode 0\n" + new string('\n', Link.MaxBytes)), out why, out incomplete);
+            r = Parse(good.Replace("scancode 0\n", "scancode 0\n" + new string('\n', Link.MaxBytes)), out why,
+                out incomplete);
             Check(o, r == null && !incomplete && why == "over " + Link.MaxBytes + " bytes",
                 "a link file over " + Link.MaxBytes + " bytes is no request (" + why + ")");
             Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 162 1 50 q")), "an unknown flag is refused");
-            Link.Parse(good.Replace("step k 162 1 50 -", "step k 162 1 50 \u001b"), out why, out incomplete);
+            Parse(good.Replace("step k 162 1 50 -", "step k 162 1 50 \u001b"), out why, out incomplete);
             Check(o, why == "line 5: unknown flag #27", "an unknown flag not printable: its number in the window (" + why + ")");
             Check(o, Refused(good.Replace("call Orbital Laser", "call Orbital\u00e9")), "a name that is not ASCII is refused");
             Check(o, Refused(good.Replace("scancode 0", "volume 11")), "a line not known is refused");
             Check(o, Refused("StratagemMacro link 1\nseq 5 8\ncall X\nscancode 0\nend 5 8\n"), "a call with no step is refused");
             Check(o, Refused("StratagemMacro link 1\nseq 5 9\nkeys now\nend 5 9\n"), "a keys request with more is refused");
-            r = Link.Parse(Steps(64, 0), out why, out incomplete);
+            r = Parse(Steps(64, 0), out why, out incomplete);
             Check(o, r != null && r.Problem == null && r.Steps.Count == 64 && r.TotalMs == 6000, "64 steps, 6000 ms in all: run"
                 + (why != null ? " (" + why + ")" : ""));
             Check(o, Refused(Steps(65, 0)), "65 steps are refused");
             Check(o, Refused(Steps(7, 1)), "6001 ms in all is refused");
-            string status = Link.Status(ver, "1 2", "done 120");
-            Check(o, status == "StratagemMacro companion 1\nversion " + ver + "\nseq 1 2\nresult done 120\nend 1 2\n", "the status text");
+            string status = Link.Status("0.7.2", "1 2", "done 120");
+            Check(o, status == "StratagemMacro companion 1\nversion 0.7.2\nseq 1 2\nresult done 120\nend 1 2\n", "the status text");
             Check(o, Marshal.SizeOf(typeof(Native.Input)) == (IntPtr.Size == 8 ? 40 : 28), "the INPUT record's size");
-            string head = GameKeys.Header + "\nversion " + ver + "\n";
+            string head = GameKeys.Header + "\nversion 0.7.2\n";
             string input = "// This file is the input config save file.\nPlayer = {\n\tX = [ { trigger = \"Tap\" device_type = \"Keyboard\" input = \"q\" } ]\n}\n"
                 + "Stratagem = {\n\tStart = [\n\t\t{\n\t\t\ttrigger = \"Hold\"\n\t\t\tdevice_type = \"PadDS\"\n\t\t\tinput = \"L1\"\n\t\t}\n"
                 + "\t\t{\n\t\t\ttrigger = \"Press\"\n\t\t\tdevice_type = \"Keyboard\"\n\t\t\tinput = \"b\"\n\t\t\tthreshold = 0.20000000298023224\n"
@@ -1454,17 +1392,17 @@ namespace HD2QD.StratagemMacro
                 + " { trigger = \"Press\" device_type = \"Mouse\" input = \"MouseButton4\" } ]\n"
                 + "\tDown = [ { trigger = \"Press\" device_type = \"PadXBOX\" input = \"XboxDown\" } ]\n}\n"
                 + "settings = {\n\tmouse_sensitivity = [\n\t\t0.08999999612569809\n\t\t0.08999999612569809\n\t]\n}\n";
-            string keys = GameKeys.Describe(ver, input, true, null);
+            string keys = GameKeys.Describe("0.7.2", input, true, null);
             Check(o, keys == head + "from game\nkey start Press 0.2 Keyboard b\nkey up Press 0 Mouse MouseButton4\nkey down none\n"
                 + "key left Press 0 Keyboard a\nkey right Press 0 Keyboard d\nend\n",
                 "the game's keys: those changed, a combination left out, a gamepad's only none, the rest the game's defaults");
-            Check(o, GameKeys.Describe(ver, input.Replace("\n", "\r\n"), true, null) == keys, "the game's keys: CRLF read too");
-            Check(o, GameKeys.Describe(ver, null, true, null) == head + "from default\nkey start Hold 0 Keyboard left ctrl\n"
+            Check(o, GameKeys.Describe("0.7.2", input.Replace("\n", "\r\n"), true, null) == keys, "the game's keys: CRLF read too");
+            Check(o, GameKeys.Describe("0.7.2", null, true, null) == head + "from default\nkey start Hold 0 Keyboard left ctrl\n"
                 + "key up Press 0 Keyboard w\nkey down Press 0 Keyboard s\nkey left Press 0 Keyboard a\nkey right Press 0 Keyboard d\nend\n",
                 "no input file in the game's folder: the game's defaults");
-            Check(o, GameKeys.Describe(ver, null, false, "no Steam user logged in") == head + "from none\nwhy no Steam user logged in\nend\n",
+            Check(o, GameKeys.Describe("0.7.2", null, false, "no Steam user logged in") == head + "from none\nwhy no Steam user logged in\nend\n",
                 "no folder: not known, and why");
-            Check(o, GameKeys.Describe(ver, "Stratagem = {\n\tStart = [ { input = \"b\"", true, null).StartsWith(head
+            Check(o, GameKeys.Describe("0.7.2", "Stratagem = {\n\tStart = [ { input = \"b\"", true, null).StartsWith(head
                 + "from none\nwhy " + GameKeys.InputFile + " unreadable: ", StringComparison.Ordinal), "a broken input file: not known");
             Check(o, GameKeys.Summary("en", keys) == "the game's stratagem keys: start Press 0.2 Keyboard b, up Press 0 Mouse MouseButton4, "
                 + "down none, left Press 0 Keyboard a, right Press 0 Keyboard d", "the keys in the window");

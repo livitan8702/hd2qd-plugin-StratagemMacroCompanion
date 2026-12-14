@@ -1,19 +1,6 @@
-// HD2QD.StratagemMacro: presses the keys of a stratagem code for the Stratagem Macro mod,
-// as a plugin for HD2 Mod Quick Deploy.
-//
-// Since Steam build 25988413 the game's Lua cannot send input any more, so the mod (inside the game)
-// writes each call to %APPDATA%\Arrowhead\Helldivers2\StratagemMacro-Link.txt: the keys to press and
-// release, with the time to wait after each. This plugin watches that file, presses those keys with
-// SendInput while the game's window is the foreground window, and writes how it went to
-// StratagemMacro-Companion.txt beside it, which the mod reads back. It also reads the game's own key
-// bindings for the stratagem menu (input_settings.config in Steam's cloud folder of the Steam user logged
-// in, found through Steam's registry entries; the mod cannot find that folder) at its start and when the mod
-// asks (a keys request: the game's menu closed, where its options are), and writes them to
-// StratagemMacro-Keys.txt beside the others, for the mod to follow. It reads and writes nothing else, and
-// never touches the game's process or memory.
-//
-// Build as a .NET Framework 4.8 class library: HD2QD.StratagemMacro.dll
-// Add it in HD2 Mod Quick Deploy's Plugins page.
+// StratagemMacro companion, reworked as a HD2 Mod Quick Deploy plugin.
+// Updated to companion 0.7.2 behavior.
+
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -22,253 +9,397 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using Microsoft.Win32;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
-using Microsoft.Win32;
+using System.Reflection;
+using System.Windows.Threading;
 
-[assembly: AssemblyTitle("HD2QD Stratagem Macro Companion")]
-[assembly: AssemblyProduct("HD2 Mod Quick Deploy Plugin")]
+[assembly: AssemblyTitle("HD2QD.StratagemMacro")]
+[assembly: AssemblyProduct("Stratagem Macro Companion")]
+[assembly: AssemblyDescription("Presses stratagem codes for the StratagemMacro mod")]
 [assembly: AssemblyVersion("0.7.2.0")]
 [assembly: AssemblyFileVersion("0.7.2.0")]
 
-namespace Hd2Qd.StratagemMacro
+namespace HD2QD.StratagemMacro
 {
-    // The HD2QD plugin entry point.
-    public static class Plugin
+    // The plugin the manager calls by name.
+    public class Plugin
     {
+        // ---- required members -------------------------------------------------------------
         public const int Api = 2;
         public const string Kind = "window";
 
-        // The key that brings the plugin's tab up over the game.
+        public static string Title(string lang) { return Words.Get(lang, "title"); }
+        public static string Summary(string lang) { return Words.Get(lang, "summary"); }
+
         public const string OverlayKey = "";
 
-        // The companion's version.
-        const string Version = "0.7.2";
-
-        // File names in the game's appdata folder.
-        const string LinkName = "StratagemMacro-Link.txt";
-        const string StatusName = "StratagemMacro-Companion.txt";
-        const string KeysName = "StratagemMacro-Keys.txt";
-        const double StaleSeconds = 2.0;
-        const int ReleaseMs = 100, StampEveryMs = 50;
-
-        static string linkPath, statusPath, keysPath;
-        static string keysSeen, keysWritten;
-        static readonly AutoResetEvent Changed = new AutoResetEvent(false);
-        static volatile bool linkTouched;
-        static volatile bool quitting;
-        static string lastSeq = "";
-        static readonly ManualResetEvent Stopped = new ManualResetEvent(false);
-        static readonly Encoding Bytes = Encoding.GetEncoding(28591);
-        static long readTime, readLength = -2;
-        static string lastProblem;
-        static bool holding;
-        static readonly List<string> heldLines = new List<string>();
-
-        // WPF log display.
-        static ScrollViewer logScroller;
-        static StackPanel logPanel;
-        static readonly object logLock = new object();
-        static volatile bool watcherStarted;
-
-        public static string Title(string lang)
+        // ---- optional: command line -------------------------------------------------------
+        public static readonly string[][] Commands =
         {
-            if (lang != null && lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
-                return "战备宏助手";
-            return "Stratagem Macro Companion";
+            new[] { "stratagem-companion", "Report the companion's state, or check the link protocol (--selftest / --parse <file>)" },
+        };
+
+        public static int Run(string command, string[] args, TextWriter output, Dictionary<string, object> host)
+        {
+            if (command != "stratagem-companion") return 2;
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (args[i] == "--selftest") return SelfTest.Run(output);
+                if (args[i] == "--parse" && i + 1 < args.Length) return ParseFile(output, args[i + 1]);
+            }
+            lock (gate)
+            {
+                output.WriteLine("Stratagem Macro Companion " + Version);
+                if (worker == null) output.WriteLine("  " + Words.Get(host["lang"] as string, "state_stopped"));
+                else output.WriteLine("  " + Words.Get(host["lang"] as string, "state_running"));
+                if (!string.IsNullOrEmpty(linkPath)) output.WriteLine("  link:   " + linkPath);
+                if (!string.IsNullOrEmpty(statusPath)) output.WriteLine("  status: " + statusPath);
+                if (!string.IsNullOrEmpty(keysPath)) output.WriteLine("  keys:   " + keysPath);
+            }
+            return 0;
         }
 
-        public static string Summary(string lang)
-        {
-            if (lang != null && lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase))
-                return "为 Stratagem Macro MOD 执行按键输入：监视游戏内 MOD 写入的请求文件，用 SendInput 替你按下战备代码。";
-            return "Executes key presses for the Stratagem Macro mod: watches the game's link file and presses stratagem codes with SendInput while the game is in front.";
-        }
-
-        // Runs once in the background when the manager starts: begins watching the link file.
+        // ---- optional: background start ---------------------------------------------------
         public static bool Start(Dictionary<string, object> host)
         {
-            if (watcherStarted) return false;
-            watcherStarted = true;
-
-            string appdata = host.TryGetValue("appdata", out var a) ? a as string : null;
-            if (string.IsNullOrEmpty(appdata))
-                appdata = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Arrowhead", "Helldivers2");
-
-            if (!Directory.Exists(appdata))
-            {
-                Log("Game folder not found: " + appdata + " (start Helldivers 2 once first).");
-                return false;
-            }
-
-            linkPath = Path.Combine(appdata, LinkName);
-            statusPath = Path.Combine(appdata, StatusName);
-            keysPath = Path.Combine(appdata, KeysName);
-
-            // Write ready status so the mod knows this plugin is active.
-            Request current = ReadRequest();
-            if (current != null) lastSeq = current.Seq;
-            WriteStatus(lastSeq, "ready");
-            Log("Watching " + linkPath);
-            Log("Waiting for calls from the game. The manager must stay running.");
-            CheckKeys();
-
-            // Start the watcher on a background thread.
-            var thread = new Thread(WatchLoop) { IsBackground = true, Name = "StratagemMacroWatcher" };
-            thread.Start();
-            return false;
+            Prepare(host);
+            EnsureWorker(host);
+            return true;
         }
+
+        // ---- window: Open -----------------------------------------------------------------
+        static Action showTab;
 
         public static void Open(Window owner, Dictionary<string, object> host)
         {
             if (showTab != null) { showTab(); return; }
+            Prepare(host);
+            EnsureWorker(host);
 
-            // Ensure the watcher is started.
-            if (!watcherStarted) Start(host);
+            string lang = Lang(host);
+            FrameworkElement content = MakeContent(host);
 
-            var lang = host.TryGetValue("lang", out var l) ? l as string : null;
-
-            // Build the log panel UI.
-            lock (logLock)
+            if (host.TryGetValue("tab", out var t)
+                && t is Func<string, FrameworkElement, Action, Dictionary<string, object>> tab)
             {
-                logPanel = new StackPanel { Margin = new Thickness(12) };
-                foreach (var line in logLines)
-                {
-                    logPanel.Children.Add(new TextBlock
-                    {
-                        Text = line,
-                        FontFamily = new FontFamily("Consolas, monospace"),
-                        FontSize = 12,
-                        Margin = new Thickness(0, 1, 0, 1),
-                        TextWrapping = TextWrapping.Wrap,
-                    });
-                }
-            }
-            logScroller = new ScrollViewer { Content = logPanel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-
-            // Add a refresh button at the top.
-            var topBar = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(12, 12, 12, 0) };
-            var refreshBtn = new Button { Content = lang != null && lang.StartsWith("zh") ? "刷新按键" : "Refresh keys", Padding = new Thickness(12, 4, 12, 4) };
-            refreshBtn.Click += delegate { CheckKeys(); };
-            topBar.Children.Add(refreshBtn);
-
-            var statusText = new TextBlock { Margin = new Thickness(12, 0, 12, 0), FontSize = 11, Foreground = Brushes.Gray };
-            statusText.Text = lang != null && lang.StartsWith("zh")
-                ? "插件版本 " + Version + " | 接口 Api 2 | 需要 HD2 Mod Quick Deploy 0.15.0+"
-                : "Plugin version " + Version + " | Api 2 | Requires HD2 Mod Quick Deploy 0.15.0+";
-
-            var content = new DockPanel { LastChildFill = true };
-            DockPanel.SetDock(topBar, Dock.Top);
-            DockPanel.SetDock(statusText, Dock.Bottom);
-            content.Children.Add(topBar);
-            content.Children.Add(statusText);
-            content.Children.Add(logScroller);
-
-            if (host.TryGetValue("tab", out var t) && t is Func<string, FrameworkElement, Action, Dictionary<string, object>> tab)
-            {
-                var handle = tab(Title(lang), content, delegate
-                {
-                    showTab = null;
-                    lock (logLock) { logScroller = null; logPanel = null; }
-                });
-                showTab = handle.TryGetValue("show", out var show) ? show as Action : null;
+                var handle = tab(Title(lang), content, OnTabClosed);
+                showTab = handle != null && handle.TryGetValue("show", out var show) ? show as Action : null;
                 return;
             }
-            var make = (Func<string, FrameworkElement, Window>)host["window"];
-            make(Title(lang), content).Show();
+            if (host.TryGetValue("window", out var w)
+                && w is Func<string, FrameworkElement, Window> window)
+            {
+                window(Title(lang), content).Show();
+            }
         }
 
-        static Action showTab;
-
-        // The watcher loop, running on a background thread.
-        static void WatchLoop()
+        static void OnTabClosed()
         {
-            string dir = Path.GetDirectoryName(linkPath);
+            showTab = null;
+            logBox = null;
+            dispatcher = null;
+            if (statusTimer != null) { statusTimer.Stop(); statusTimer = null; }
+        }
+
+        static string StatusLine(string lang)
+        {
+            bool alive = worker != null && worker.IsAlive;
+            if (alive) return Words.Get(lang, "state_running") + " " + (string.IsNullOrEmpty(watchDir) ? "" : watchDir);
+            if (!pathsReady) return Words.Get(lang, "no_dir");
+            return Words.Get(lang, "state_stopped");
+        }
+
+        // ---- the interface ----------------------------------------------------------------
+        static TextBox logBox;
+        static TextBlock stateLine;
+        static Dispatcher dispatcher;
+        static DispatcherTimer statusTimer;
+
+        static FrameworkElement MakeContent(Dictionary<string, object> host)
+        {
+            string lang = Lang(host);
+            var panel = new StackPanel { Margin = new Thickness(20, 16, 20, 16), MaxWidth = 720 };
+
+            var head = new TextBlock
+            {
+                Text = Title(lang),
+                FontSize = 20,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Brush(host, "Ink"),
+            };
+            panel.Children.Add(head);
+
+            var blurb = new TextBlock
+            {
+                Text = Summary(lang),
+                FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 6, 0, 0),
+                Foreground = Brush(host, "Muted"),
+            };
+            panel.Children.Add(blurb);
+
+            stateLine = new TextBlock
+            {
+                Text = StatusLine(lang),
+                FontSize = 13,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 10),
+                Foreground = Brush(host, "Blue"),
+            };
+            panel.Children.Add(stateLine);
+
+            statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+            statusTimer.Tick += delegate { if (stateLine != null) stateLine.Text = StatusLine(lang); };
+            statusTimer.Start();
+
+            logBox = new TextBox
+            {
+                IsReadOnly = true,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                Height = 320,
+                FontFamily = new FontFamily("Consolas, Microsoft YaHei UI, monospace"),
+                FontSize = 13,
+                BorderThickness = new Thickness(1),
+                BorderBrush = Brush(host, "Grid"),
+                Background = Brush(host, "Ground900"),
+                Foreground = Brush(host, "Ink"),
+            };
+            lock (ring) foreach (string line in ring) logBox.AppendText(line + "\n");
+            logBox.CaretIndex = logBox.Text.Length;
+            panel.Children.Add(logBox);
+
+            var hint = new TextBlock
+            {
+                Text = Words.Get(lang, "hint"),
+                FontSize = 12,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 10, 0, 0),
+                Foreground = Brush(host, "Muted"),
+            };
+            panel.Children.Add(hint);
+
+            dispatcher = panel.Dispatcher ?? (Application.Current != null ? Application.Current.Dispatcher : null);
+            return new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        }
+
+        static Brush Brush(Dictionary<string, object> host, string key)
+        {
             try
             {
-                using (var watcher = new FileSystemWatcher(dir, LinkName))
-                {
-                    watcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName | NotifyFilters.CreationTime;
-                    FileSystemEventHandler touched = delegate { linkTouched = true; Changed.Set(); };
-                    watcher.Changed += touched;
-                    watcher.Created += touched;
-                    watcher.Renamed += delegate { linkTouched = true; Changed.Set(); };
-                    watcher.EnableRaisingEvents = true;
+                object b = Application.Current != null ? Application.Current.TryFindResource(key) : null;
+                if (b is Brush brush) return brush;
+            }
+            catch { }
+            return Brushes.Black;
+        }
 
-                    while (!quitting)
-                    {
-                        bool woken = Changed.WaitOne(500);
-                        linkTouched = false;
-                        if (!woken && !LinkChanged()) continue;
-                        Request request = ReadRequest();
-                        if (request == null || request.Seq == lastSeq) continue;
-                        lastSeq = request.Seq;
-                        Handle(request);
-                    }
+        // ---- shared host / paths ----------------------------------------------------------
+        const string Version = "0.7.2";
+        const string LinkName = "StratagemMacro-Link.txt";
+        const string StatusName = "StratagemMacro-Companion.txt";
+        const string KeysName = "StratagemMacro-Keys.txt";
+
+        static readonly object gate = new object();
+        static string linkPath, statusPath, keysPath, watchDir;
+        static bool pathsReady;
+        static Dictionary<string, object> saved;
+
+        static void Prepare(Dictionary<string, object> host)
+        {
+            if (host == null) return;
+            saved = host;
+            if (pathsReady) return;
+
+            string appdata = host.TryGetValue("appdata", out var a) ? a as string : null;
+            if (string.IsNullOrEmpty(appdata))
+                appdata = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrEmpty(appdata)) return;
+            string dir = Path.Combine(appdata, "Arrowhead", "Helldivers2");
+            watchDir = dir;
+            linkPath = Path.Combine(dir, LinkName);
+            statusPath = Path.Combine(dir, StatusName);
+            keysPath = Path.Combine(dir, KeysName);
+            pathsReady = true;
+        }
+
+        static string Lang(Dictionary<string, object> host)
+        {
+            object v = host != null && host.TryGetValue("lang", out var o) ? o : null;
+            return v as string ?? "en";
+        }
+
+        // ---- the background watcher -------------------------------------------------------
+        static Thread worker;
+
+        static void EnsureWorker(Dictionary<string, object> host)
+        {
+            lock (gate)
+            {
+                if (worker != null && worker.IsAlive) return;
+                worker = null;
+                if (!pathsReady)
+                {
+                    Post(host, Words.Get(Lang(host), "no_dir"));
+                    return;
                 }
+                if (!Directory.Exists(watchDir))
+                {
+                    Post(host, Words.Get(Lang(host), "no_dir") + " " + watchDir);
+                    return;
+                }
+                var start = host;
+                worker = new Thread(() => GuardedWatcher(start)) { IsBackground = true, Name = "StratagemMacro" };
+                worker.Start();
+            }
+        }
+
+        static void GuardedWatcher(Dictionary<string, object> host)
+        {
+            try
+            {
+                RunWatcher(host);
+            }
+            catch (Exception e)
+            {
+                Post(host, "watcher stopped by an error: " + e.Message);
             }
             finally
             {
-                Stopped.Set();
+                lock (gate) if (worker != null && !worker.IsAlive) worker = null;
             }
         }
 
-        static void Handle(Request request)
+        static void RunWatcher(Dictionary<string, object> host)
+        {
+            string lang = Lang(host);
+            bool alone;
+            using (var mutex = new Mutex(true, "Local\\StratagemMacroCompanion_" + FolderKey(watchDir), out alone))
+            {
+                if (!alone)
+                {
+                    Post(host, Words.Get(lang, "already_running"));
+                    return;
+                }
+
+                Native.timeBeginPeriod(1);
+                try
+                {
+                    using (var watcher = new FileSystemWatcher(watchDir, LinkName))
+                    {
+                        watcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size
+                            | NotifyFilters.FileName | NotifyFilters.CreationTime;
+                        FileSystemEventHandler touched = delegate { linkTouched = true; Changed.Set(); };
+                        watcher.Changed += touched;
+                        watcher.Created += touched;
+                        watcher.Renamed += delegate { linkTouched = true; Changed.Set(); };
+                        watcher.EnableRaisingEvents = true;
+
+                        // A request from before this start is never run.
+                        Request current = ReadRequest();
+                        lastSeq = current != null ? current.Seq : "";
+                        WriteStatus(host, lang, lastSeq, "ready");
+                        Post(host, Words.Get(lang, "watching") + " " + linkPath);
+                        CheckKeys(host, lang);
+
+                        while (!quitting)
+                        {
+                            bool woken = Changed.WaitOne(500);
+                            linkTouched = false;
+                            if (!woken && !LinkChanged()) continue;
+                            Request request = ReadRequest();
+                            if (request == null || request.Seq == lastSeq) continue;
+                            lastSeq = request.Seq;
+                            Handle(host, lang, request);
+                        }
+                    }
+                }
+                finally
+                {
+                    Native.timeEndPeriod(1);
+                    Stopped.Set();
+                }
+                Post(host, Words.Get(lang, "stopped"));
+            }
+        }
+
+        // request handling --------------------------------------------------------------
+        const double StaleSeconds = 2.0;
+        const int ReleaseMs = 100;
+        const int StampEveryMs = 50;
+
+        static string lastSeq = "";
+        static volatile bool linkTouched;
+        static volatile bool quitting;
+        static readonly AutoResetEvent Changed = new AutoResetEvent(false);
+        static readonly ManualResetEvent Stopped = new ManualResetEvent(false);
+        static string lastProblem;
+
+        static void Handle(Dictionary<string, object> host, string lang, Request request)
         {
             if (request.Problem != null)
             {
-                Finish(request, "refused bad_request", "not run, a bad request: " + request.Problem);
+                Finish(host, lang, request, "refused bad_request", "not run, a bad request: " + request.Problem);
                 return;
             }
+
+            // A cancel and a keys request press nothing: done however late they were seen.
             if (request.Cancel)
             {
-                Finish(request, "done 0", "done");
+                Finish(host, lang, request, "done 0", Words.Get(lang, "done"));
                 return;
             }
             if (request.Keys)
             {
-                CheckKeys();
-                WriteStatus(request.Seq, "done 0");
+                CheckKeys(host, lang);
+                WriteStatus(host, lang, request.Seq, "done 0");
                 return;
             }
+
             double age = (DateTime.UtcNow - SafeWriteTime(linkPath)).TotalSeconds;
             if (age > StaleSeconds)
             {
-                Finish(request, "refused stale", "not run: written " + age.ToString("0.0", CultureInfo.InvariantCulture) + " s ago");
+                Finish(host, lang, request, "refused stale", "not run: written "
+                    + age.ToString("0.0", CultureInfo.InvariantCulture) + " s ago");
                 return;
             }
-            if (!KeysHelper.GameInFront())
+            if (!Keys.GameInFront())
             {
-                Finish(request, "refused not_in_front", "not run: the game's window is not in front");
+                Finish(host, lang, request, "refused not_in_front", Words.Get(lang, "not_in_front"));
                 return;
             }
             var clock = Stopwatch.StartNew();
             string result = Press(request);
             long ms = clock.ElapsedMilliseconds;
-            if (result == null) Finish(request, "done " + ms, "done in " + ms + " ms");
-            else Finish(request, result, result.Replace('_', ' ') + " after " + ms + " ms");
+            if (result == null) Finish(host, lang, request, "done " + ms, Words.Get(lang, "done_in") + ms + Words.Get(lang, "ms"));
+            else Finish(host, lang, request, result, result.Replace('_', ' ') + Words.Get(lang, "after") + ms + Words.Get(lang, "ms"));
         }
 
+        // Presses the request's keys; null when every one went in, else the result to report.
         static string Press(Request request)
         {
-            var pressed = new List<StepLine>();
+            var pressed = new List<Step>();
             string outcome = null;
             bool fineTimer = Native.timeBeginPeriod(1) == 0;
-            holding = true;
             try
             {
-                foreach (StepLine step in request.Steps)
+                foreach (Step step in request.Steps)
                 {
                     outcome = Interrupted();
                     if (outcome != null) return outcome;
-                    if (step.Down && step.Repress && KeysHelper.Held(step.Vk) && !pressed.Exists(s => s.Vk == step.Vk))
+                    if (step.Down && step.Repress && Keys.Held(step.Vk) && !pressed.Exists(s => s.Vk == step.Vk))
                     {
-                        if (!KeysHelper.Send(step, false, request.ScanCodesOnly)) return "failed input_refused";
+                        // The player holds this key: release it first, so the press is new. The release
+                        // only has to be seen by the game; the wait is at most 100 ms.
+                        if (!Keys.Send(step, false, request.ScanCodesOnly)) return "failed input_refused";
                         outcome = Wait(Math.Max(16, Math.Min(step.WaitMs, ReleaseMs)));
                         if (outcome != null) return outcome;
                     }
-                    if (!KeysHelper.Send(step, step.Down, request.ScanCodesOnly)) return "failed input_refused";
+                    if (!Keys.Send(step, step.Down, request.ScanCodesOnly)) return "failed input_refused";
                     if (step.Down) pressed.Add(step);
                     else pressed.RemoveAll(s => s.Vk == step.Vk);
                     outcome = Wait(step.WaitMs);
@@ -278,8 +409,7 @@ namespace Hd2Qd.StratagemMacro
             }
             finally
             {
-                foreach (StepLine step in pressed) KeysHelper.Send(step, false, request.ScanCodesOnly);
-                holding = false;
+                foreach (Step step in pressed) Keys.Send(step, false, request.ScanCodesOnly);
                 if (fineTimer) Native.timeEndPeriod(1);
             }
         }
@@ -287,7 +417,7 @@ namespace Hd2Qd.StratagemMacro
         static string Interrupted()
         {
             if (quitting) return "aborted quitting";
-            if (!KeysHelper.GameInFront()) return "aborted not_in_front";
+            if (!Keys.GameInFront()) return "aborted not_in_front";
             if (linkTouched)
             {
                 linkTouched = false;
@@ -307,6 +437,8 @@ namespace Hd2Qd.StratagemMacro
             long stampAt = StampEveryMs;
             while (clock.ElapsedMilliseconds < ms)
             {
+                // The watcher may miss a change: look at the link file's time and length now and then
+                // too, so a cancel or a newer request still stops the keys.
                 if (clock.ElapsedMilliseconds >= stampAt)
                 {
                     stampAt += StampEveryMs;
@@ -319,102 +451,24 @@ namespace Hd2Qd.StratagemMacro
             return null;
         }
 
-        static void Finish(Request request, string result, string line)
+        static void Finish(Dictionary<string, object> host, string lang, Request request, string result, string line)
         {
-            WriteStatus(request.Seq, result);
-            Log((request.Keys ? "keys" : request.Cancel ? "cancel" : request.Name.Length > 0 ? "call " + request.Name
-                : "request " + request.Seq) + ": " + line);
+            WriteStatus(host, lang, request.Seq, result);
+            string label = request.Keys ? "keys" : request.Cancel ? "cancel"
+                : request.Name.Length > 0 ? "call " + request.Name : "request " + request.Seq;
+            Post(host, label + ": " + line);
         }
 
-        static DateTime SafeWriteTime(string path)
+        // status / keys files -------------------------------------------------------------
+        static void WriteStatus(Dictionary<string, object> host, string lang, string seq, string result)
         {
-            try { return File.GetLastWriteTimeUtc(path); }
-            catch (IOException) { return DateTime.MinValue; }
-            catch (UnauthorizedAccessException) { return DateTime.MinValue; }
+            WriteText(statusPath, Link.Status(Version, seq, result));
         }
 
-        static bool LinkChanged()
-        {
-            long time, length;
-            Stamp(out time, out length);
-            return time != readTime || length != readLength;
-        }
-
-        static void Stamp(out long time, out long length)
-        {
-            time = 0; length = -1;
-            try
-            {
-                var info = new FileInfo(linkPath);
-                if (!info.Exists) return;
-                time = info.LastWriteTimeUtc.Ticks;
-                length = info.Length;
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-
-        static Request ReadRequest()
-        {
-            Stamp(out readTime, out readLength);
-            string text = null;
-            for (int attempt = 0; attempt < 5 && text == null; attempt++)
-            {
-                try
-                {
-                    using (var stream = new FileStream(linkPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
-                    using (var reader = new StreamReader(stream, Bytes))
-                    {
-                        var buffer = new char[LinkParser.MaxBytes + 1];
-                        text = new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length));
-                    }
-                }
-                catch (FileNotFoundException) { return null; }
-                catch (DirectoryNotFoundException) { return null; }
-                catch (IOException) { Thread.Sleep(2); }
-                catch (UnauthorizedAccessException) { Thread.Sleep(2); }
-            }
-            string why;
-            bool incomplete;
-            Request request = LinkParser.Parse(text, out why, out incomplete);
-            if (text == null || (incomplete && text.Length > 0)) readLength = -2;
-            if (request == null && !incomplete && why != lastProblem)
-            {
-                lastProblem = why;
-                Log("ignored the link file: " + why);
-            }
-            return request;
-        }
-
-        static void WriteStatus(string seq, string result)
-        {
-            WriteText(statusPath, LinkParser.Status(seq, result, Version));
-        }
-
-        static bool WriteText(string path, string text)
-        {
-            byte[] bytes = Encoding.ASCII.GetBytes(text);
-            for (int attempt = 0; attempt < 20; attempt++)
-            {
-                try
-                {
-                    using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
-                    {
-                        stream.Write(bytes, 0, bytes.Length);
-                    }
-                    return true;
-                }
-                catch (IOException) { Thread.Sleep(2); }
-                catch (UnauthorizedAccessException) { Thread.Sleep(2); }
-            }
-            Log("could not write " + path);
-            return false;
-        }
-
-        static void CheckKeys()
+        static void CheckKeys(Dictionary<string, object> host, string lang)
         {
             string why = null;
-            string path = GameKeysReader.Locate(out why);
+            string path = GameKeys.Locate(out why);
             bool there = false, folderThere = false;
             long time = 0;
             if (path != null)
@@ -427,14 +481,16 @@ namespace Hd2Qd.StratagemMacro
                 }
                 catch (IOException) { return; }
                 catch (UnauthorizedAccessException) { return; }
-                catch (ArgumentException) { why = "Steam's folder unusable"; path = null; }
+                catch (ArgumentException) { why = Words.Get(lang, "steam_unusable"); path = null; }
             }
             string seen = (path ?? "?" + why) + "|" + there + "|" + time + "|" + folderThere;
             if (seen == keysSeen) return;
+
             string text = null;
             if (there)
             {
                 text = ReadShared(path);
+                // Empty: the game is rewriting it now; read once more a moment later.
                 if (text != null && text.Trim().Length == 0)
                 {
                     Thread.Sleep(150);
@@ -442,29 +498,57 @@ namespace Hd2Qd.StratagemMacro
                 }
                 if (text == null || text.Trim().Length == 0) return;
             }
-            string keys = GameKeysReader.Describe(text, folderThere, why, Version);
+
+            string keys = GameKeys.Describe(Version, text, folderThere, why);
             if (there && keys.Contains("\nfrom none\n"))
             {
+                // The game may be writing it: read once more a moment later; still unreadable,
+                // read again at the next request.
                 Thread.Sleep(150);
                 text = ReadShared(path);
                 if (text == null) return;
-                keys = GameKeysReader.Describe(text, folderThere, why, Version);
+                keys = GameKeys.Describe(Version, text, folderThere, why);
                 if (keys.Contains("\nfrom none\n")) seen = null;
             }
             if (keys != keysWritten)
             {
                 if (!WriteText(keysPath, keys)) return;
                 keysWritten = keys;
-                Log(GameKeysReader.Summary(keys));
+                Post(host, GameKeys.Summary(lang, keys));
             }
             keysSeen = seen;
+        }
+
+        static string keysSeen, keysWritten;
+        static readonly Encoding Bytes = Encoding.GetEncoding(28591);
+
+        static bool WriteText(string path, string text)
+        {
+            byte[] bytes = Encoding.ASCII.GetBytes(text);
+            for (int attempt = 0; attempt < 20; attempt++)
+            {
+                try
+                {
+                    using (var stream = new FileStream(path, FileMode.Create, FileAccess.Write,
+                        FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        stream.Write(bytes, 0, bytes.Length);
+                    }
+                    return true;
+                }
+                catch (IOException) { Thread.Sleep(2); }
+                catch (UnauthorizedAccessException) { Thread.Sleep(2); }
+            }
+            Post(saved, "could not write " + path);
+            return false;
         }
 
         static string ReadShared(string path)
         {
             try
             {
-                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete))
                 using (var reader = new StreamReader(stream, Encoding.UTF8))
                 {
                     if (stream.Length > 1024 * 1024) return null;
@@ -475,84 +559,206 @@ namespace Hd2Qd.StratagemMacro
             catch (UnauthorizedAccessException) { return null; }
         }
 
-        // Log lines for the WPF UI.
-        static readonly List<string> logLines = new List<string>();
-        static readonly int MaxLogLines = 200;
+        // The link file's write time and length when it was read last.
+        static long readTime, readLength = -2;
 
-        static void Log(string line)
+        static void Stamp(out long time, out long length)
         {
-            line = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " " + line;
-            if (holding)
-            {
-                heldLines.Add(line);
-                return;
-            }
-            foreach (string held in heldLines) AppendLog(held);
-            heldLines.Clear();
-            AppendLog(line);
-        }
-
-        static void AppendLog(string line)
-        {
-            lock (logLock)
-            {
-                logLines.Add(line);
-                while (logLines.Count > MaxLogLines) logLines.RemoveAt(0);
-                // Update UI if the tab is open.
-                if (logPanel != null && logScroller != null)
-                {
-                    try
-                    {
-                        logPanel.Dispatcher.BeginInvoke(new Action(delegate
-                        {
-                            logPanel.Children.Add(new TextBlock
-                            {
-                                Text = line,
-                                FontFamily = new FontFamily("Consolas, monospace"),
-                                FontSize = 12,
-                                Margin = new Thickness(0, 1, 0, 1),
-                                TextWrapping = TextWrapping.Wrap,
-                            });
-                            while (logPanel.Children.Count > MaxLogLines) logPanel.Children.RemoveAt(0);
-                            logScroller.ScrollToEnd();
-                        }));
-                    }
-                    catch { }
-                }
-            }
-        }
-
-        // Optional: mark the Stratagem Macro mod's folder.
-        public static Dictionary<string, object> ModNote(string modFolder, Dictionary<string, object> host)
-        {
-            // Check if this mod is the Stratagem Macro mod by looking for its characteristic files.
+            time = 0;
+            length = -1;
             try
             {
-                if (File.Exists(Path.Combine(modFolder, "StratagemMacro.lua")) ||
-                    Directory.GetFiles(modFolder, "StratagemMacro*").Length > 0)
-                {
-                    string lang = host.TryGetValue("lang", out var l) ? l as string : "en";
-                    string text = lang != null && lang.StartsWith("zh") ? "需要按键助手" : "needs key companion";
-                    string tip = lang != null && lang.StartsWith("zh")
-                        ? "此 MOD 需要本插件在后台运行以执行按键输入"
-                        : "This mod needs this plugin running to execute key input";
-                    return new Dictionary<string, object>
-                    {
-                        ["text"] = text,
-                        ["tip"] = tip,
-                        ["colour"] = "Blue",
-                    };
-                }
+                var info = new FileInfo(linkPath);
+                if (!info.Exists) return;
+                time = info.LastWriteTimeUtc.Ticks;
+                length = info.Length;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            return null;
+        }
+
+        static bool LinkChanged()
+        {
+            long time, length;
+            Stamp(out time, out length);
+            return time != readTime || length != readLength;
+        }
+
+        static Request ReadRequest()
+        {
+            // Its time and length taken first: a change while it is read shows at the next look.
+            Stamp(out readTime, out readLength);
+            string text = null;
+            for (int attempt = 0; attempt < 5 && text == null; attempt++)
+            {
+                try
+                {
+                    using (var stream = new FileStream(linkPath, FileMode.Open, FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete))
+                    using (var reader = new StreamReader(stream, Bytes))
+                    {
+                        // A request's longest and one byte more: Parse refuses a longer file.
+                        var buffer = new char[Link.MaxBytes + 1];
+                        text = new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length));
+                    }
+                }
+                catch (FileNotFoundException) { return null; }
+                catch (DirectoryNotFoundException) { return null; }
+                catch (IOException) { Thread.Sleep(2); }
+                catch (UnauthorizedAccessException) { Thread.Sleep(2); }
+            }
+            string why;
+            bool incomplete;
+            Request request = Link.Parse(text, out why, out incomplete);
+            // Not read, or caught while it was being written: read again at the next look.
+            if (text == null || (incomplete && text.Length > 0)) readLength = -2;
+            if (request == null && !incomplete && why != lastProblem)
+            {
+                lastProblem = why;
+                Post(saved, "ignored the link file: " + why);
+            }
+            return request;
+        }
+
+        static DateTime SafeWriteTime(string path)
+        {
+            try { return File.GetLastWriteTimeUtc(path); }
+            catch (IOException) { return DateTime.MinValue; }
+            catch (UnauthorizedAccessException) { return DateTime.MinValue; }
+        }
+
+        static int ParseFile(TextWriter output, string path)
+        {
+            string why;
+            bool incomplete;
+            Request request = Link.Parse(File.ReadAllText(path, Bytes), out why, out incomplete);
+            if (request == null || request.Problem != null)
+            {
+                output.WriteLine("bad: " + why
+                    + (incomplete ? " (incomplete)" : request != null ? " (refused bad_request)" : ""));
+                return 1;
+            }
+            var keys = new StringBuilder();
+            foreach (Step step in request.Steps)
+            {
+                keys.Append(step.Mouse ? 'm' : 'k').Append(step.Vk).Append(step.Down ? '+' : '-');
+                if (step.Extended) keys.Append('x');
+                if (step.Repress) keys.Append('r');
+                keys.Append(' ');
+            }
+            output.WriteLine("ok: seq " + request.Seq
+                + (request.Cancel ? " cancel" : request.Keys ? " keys" : " call " + request.Name)
+                + " scancode " + (request.ScanCodesOnly ? 1 : 0) + " steps " + request.Steps.Count
+                + " ms " + request.TotalMs
+                + (request.Steps.Count > 0 ? " keys " + keys.ToString().TrimEnd() : ""));
+            return 0;
+        }
+
+        // The log line is shown in the panel (when open), the status bar, and kept for a re-open.
+        static readonly List<string> ring = new List<string>();
+
+        static void Post(Dictionary<string, object> host, string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            string stamp = DateTime.Now.ToString("HH:mm:ss", CultureInfo.InvariantCulture) + " " + line;
+            lock (ring)
+            {
+                ring.Add(stamp);
+                while (ring.Count > 400) ring.RemoveAt(0);
+            }
+            var d = dispatcher;
+            if (d != null && !d.HasShutdownStarted)
+            {
+                d.BeginInvoke(new Action(delegate
+                {
+                    var box = logBox;
+                    if (box != null) { box.AppendText(stamp + "\n"); box.CaretIndex = box.Text.Length; }
+                }));
+            }
+            if (host != null && host.TryGetValue("foot", out var f) && f is Action<string, string> foot)
+            {
+                var dd = dispatcher;
+                if (dd != null && !dd.HasShutdownStarted) dd.BeginInvoke(new Action(delegate { foot(line, "Muted"); }));
+            }
+        }
+
+        // FNV-1a of the folder's full path, lower-cased: the same folder always gives the same key.
+        static string FolderKey(string dir)
+        {
+            string path = Path.GetFullPath(dir).TrimEnd('\\', '/').ToLowerInvariant();
+            uint hash = 2166136261;
+            foreach (char c in path) { hash ^= c; hash *= 16777619; }
+            return hash.ToString("x8", CultureInfo.InvariantCulture);
         }
     }
 
-    // === Logic classes (unchanged from the original companion) ===
+    // ---- wording, in the manager's language ---------------------------------------------
+    static class Words
+    {
+        static readonly Dictionary<string, Dictionary<string, string>> Langs =
+            new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            {
+                "en", new Dictionary<string, string>
+                {
+                    { "title", "Stratagem Macro Companion" },
+                    { "summary", "Presses the keys of a stratagem code for the StratagemMacro mod while Helldivers 2 is in front." },
+                    { "hint", "Keep the manager running while you play. The companion watches the game's link file and presses codes; closing this tab only hides the log." },
+                    { "state_running", "Running: watching the game's link file." },
+                    { "state_stopped", "Stopped." },
+                    { "no_dir", "Game folder not found (start Helldivers 2 once first):" },
+                    { "already_running", "Another companion is already running for this folder." },
+                    { "watching", "Watching" },
+                    { "stopped", "Stopped." },
+                    { "done", "done" },
+                    { "done_in", "done in " },
+                    { "after", " after " },
+                    { "ms", " ms" },
+                    { "not_in_front", "not run: the game's window is not in front" },
+                    { "steam_unusable", "Steam's folder unusable" },
+                    { "keys_none", "the game's stratagem keys: not known" },
+                    { "keys_head", "the game's stratagem keys" },
+                }
+            },
+            {
+                "zh-CN", new Dictionary<string, string>
+                {
+                    { "title", "Stratagem-Macro-Companion" },
+                    { "summary", "在《绝地潜兵 2》窗口位于前台时，为 StratagemMacro MOD 按下战备代码对应的按键。" },
+                    { "hint", "游戏期间请保持管理器运行。Companion会监视游戏的链接文件并按键；关闭此标签只是隐藏日志，后台仍在运行。" },
+                    { "state_running", "正在运行：监视游戏的链接文件。" },
+                    { "state_stopped", "已停止。" },
+                    { "no_dir", "未找到游戏目录（请先启动一次《绝地潜兵 2》）：" },
+                    { "already_running", "该目录已有另一个Companion在运行。" },
+                    { "watching", "正在监视" },
+                    { "stopped", "已停止。" },
+                    { "done", "已完成" },
+                    { "done_in", "已完成，用时 " },
+                    { "after", "，用时 " },
+                    { "ms", " 毫秒" },
+                    { "not_in_front", "未执行：游戏窗口不在前台" },
+                    { "steam_unusable", "Steam 目录不可用" },
+                    { "keys_none", "游戏的战备菜单按键：未知" },
+                    { "keys_head", "游戏的战备菜单按键" },
+                }
+            },
+        };
 
-    sealed class StepLine
+        public static string Get(string lang, string key)
+        {
+            if (!string.IsNullOrEmpty(lang))
+            {
+                if (Langs.TryGetValue(lang, out var whole) && whole.TryGetValue(key, out var full)) return full;
+                int dash = lang.IndexOf('-');
+                string base_ = dash > 0 ? lang.Substring(0, dash) : lang;
+                if (Langs.TryGetValue(base_, out var part) && part.TryGetValue(key, out var p)) return p;
+            }
+            return Langs["en"].TryGetValue(key, out var en) ? en : key;
+        }
+    }
+
+    // ---- protocol model (0.7.2) ----------------------------------------------------------
+    sealed class Step
     {
         public bool Mouse;
         public int Vk;
@@ -569,12 +775,13 @@ namespace Hd2Qd.StratagemMacro
         public bool Keys;
         public string Name = "";
         public bool ScanCodesOnly;
-        public readonly List<StepLine> Steps = new List<StepLine>();
+        public readonly List<Step> Steps = new List<Step>();
         public int TotalMs;
+        // Why a whole request breaks a rule (answered refused bad_request, never run), or null.
         public string Problem;
     }
 
-    static class LinkParser
+    static class Link
     {
         public const string RequestHeader = "StratagemMacro link 1";
         public const string StatusHeader = "StratagemMacro companion 1";
@@ -582,10 +789,14 @@ namespace Hd2Qd.StratagemMacro
         public const int MaxWaitMs = 1000;
         public const int MaxTotalMs = 6000;
         public const int MaxName = 64;
+        // A link file longer than this is no request (the mod's are under 2 KB): read no further.
         public const int MaxBytes = 8192;
 
         static readonly int[] MouseButtons = { 1, 2, 4, 5, 6 };
 
+        // The request in text, or null while it is not whole (its header, seq and end lines): why says what is
+        // wrong; incomplete: the file is being written (no end line yet), so it is read again later. A whole
+        // request that breaks a rule comes back with its Problem (why too): it is refused, never run.
         public static Request Parse(string text, out string why, out bool incomplete)
         {
             why = null;
@@ -666,6 +877,8 @@ namespace Hd2Qd.StratagemMacro
             return "unknown line";
         }
 
+        // A key no stratagem's keys can be: the Windows and menu keys, sleep, and the browser, volume,
+        // media and launch keys. Never pressed.
         static bool NoCallKey(int vk)
         {
             return (vk >= 0x5B && vk <= 0x5D) || vk == 0x5F || (vk >= 0xA6 && vk <= 0xB7);
@@ -675,7 +888,7 @@ namespace Hd2Qd.StratagemMacro
         {
             if (words.Length != 6) return "a step has 5 fields";
             if (request.Steps.Count >= MaxSteps) return "more than " + MaxSteps + " steps";
-            var step = new StepLine();
+            var step = new Step();
             if (words[1] == "m") step.Mouse = true;
             else if (words[1] != "k") return "device is k or m";
             int vk, down, wait;
@@ -708,23 +921,24 @@ namespace Hd2Qd.StratagemMacro
             return true;
         }
 
-        public static string Status(string seq, string result, string version)
+        public static string Status(string version, string seq, string result)
         {
             return StatusHeader + "\nversion " + version + "\nseq " + seq + "\nresult " + result + "\nend " + seq + "\n";
         }
     }
 
-    sealed class SjsonParser
+    // ---- SJSON reader --------------------------------------------------------------------
+    sealed class Sjson
     {
         readonly string text;
         int at;
 
-        SjsonParser(string text) { this.text = text; }
+        Sjson(string text) { this.text = text; }
 
         public static Dictionary<string, object> Parse(string text, out string why)
         {
             why = null;
-            try { return new SjsonParser(text ?? "").Members('\0'); }
+            try { return new Sjson(text ?? "").Members('\0'); }
             catch (FormatException e) { why = e.Message; return null; }
         }
 
@@ -820,7 +1034,8 @@ namespace Hd2Qd.StratagemMacro
         }
     }
 
-    static class GameKeysReader
+    // ---- the game's key bindings ---------------------------------------------------------
+    static class GameKeys
     {
         public const string Header = "StratagemMacro keys 1";
         public const string InputFile = "input_settings.config";
@@ -855,14 +1070,14 @@ namespace Hd2Qd.StratagemMacro
             return null;
         }
 
-        public static string Describe(string text, bool folderThere, string why, string version)
+        public static string Describe(string version, string text, bool folderThere, string why)
         {
             Dictionary<string, object> stratagem = null;
             string from = "none";
             if (text != null)
             {
                 string problem;
-                Dictionary<string, object> root = SjsonParser.Parse(text, out problem);
+                Dictionary<string, object> root = Sjson.Parse(text, out problem);
                 if (root == null) why = InputFile + " unreadable: " + problem;
                 else
                 {
@@ -938,7 +1153,7 @@ namespace Hd2Qd.StratagemMacro
             return plain.ToString();
         }
 
-        public static string Summary(string keys)
+        public static string Summary(string lang, string keys)
         {
             var parts = new List<string>();
             string from = "", why = "";
@@ -948,12 +1163,13 @@ namespace Hd2Qd.StratagemMacro
                 else if (line.StartsWith("why ", StringComparison.Ordinal)) why = line.Substring(4);
                 else if (line.StartsWith("key ", StringComparison.Ordinal)) parts.Add(line.Substring(4));
             }
-            if (from == "none") return "the game's stratagem keys: not known (" + why + "); the mod uses its own settings";
-            return "the game's stratagem keys" + (from == "default" ? " (the game's defaults)" : "") + ": "
+            if (from == "none") return Words.Get(lang, "keys_none") + " (" + why + ")";
+            return Words.Get(lang, "keys_head") + (from == "default" ? " (the game's defaults)" : "") + ": "
                 + string.Join(", ", parts.ToArray());
         }
     }
 
+    // ---- Win32 ---------------------------------------------------------------------------
     static class Native
     {
         [StructLayout(LayoutKind.Sequential)]
@@ -990,7 +1206,7 @@ namespace Hd2Qd.StratagemMacro
         public static extern uint timeEndPeriod(uint ms);
     }
 
-    static class KeysHelper
+    static class Keys
     {
         static readonly IntPtr Mark = new IntPtr(0x534D4143);
         const uint InputMouse = 0, InputKeyboard = 1;
@@ -998,14 +1214,13 @@ namespace Hd2Qd.StratagemMacro
         static readonly Native.Input[] One = new Native.Input[1];
         static readonly int Size = Marshal.SizeOf(typeof(Native.Input));
         static uint gamePid;
-        const string GameProcess = "helldivers2";
 
         public static bool Held(int vk)
         {
             return (Native.GetAsyncKeyState(vk) & 0x8000) != 0;
         }
 
-        public static bool Send(StepLine step, bool down, bool scanCodesOnly)
+        public static bool Send(Step step, bool down, bool scanCodesOnly)
         {
             var input = new Native.Input();
             if (step.Mouse)
@@ -1051,13 +1266,133 @@ namespace Hd2Qd.StratagemMacro
             {
                 using (Process process = Process.GetProcessById((int)pid))
                 {
-                    if (!string.Equals(process.ProcessName, GameProcess, StringComparison.OrdinalIgnoreCase)) return false;
+                    if (!string.Equals(process.ProcessName, "helldivers2", StringComparison.OrdinalIgnoreCase)) return false;
                 }
             }
             catch (ArgumentException) { return false; }
             catch (InvalidOperationException) { return false; }
             gamePid = pid;
             return true;
+        }
+    }
+
+    // ---- self test -----------------------------------------------------------------------
+    static class SelfTest
+    {
+        static int failures;
+
+        static void Check(TextWriter o, bool ok, string what)
+        {
+            o.WriteLine((ok ? "  ok    " : "  FAIL  ") + what);
+            if (!ok) failures++;
+        }
+
+        static Request Parse(string text, out string why, out bool incomplete)
+        {
+            return Link.Parse(text, out why, out incomplete);
+        }
+
+        static bool Refused(string text)
+        {
+            string why;
+            bool incomplete;
+            Request r = Link.Parse(text, out why, out incomplete);
+            return r != null && r.Problem != null && r.Problem == why && !incomplete;
+        }
+
+        static string Steps(int count, int lastMs)
+        {
+            var text = new StringBuilder("StratagemMacro link 1\nseq 1 1\ncall X\n");
+            for (int i = 0; i < count; i++)
+                text.Append("step k 87 1 ").Append(i < 6 ? 1000 : i == count - 1 ? lastMs : 0).Append(" -\n");
+            return text.Append("end 1 1\n").ToString();
+        }
+
+        public static int Run(TextWriter o)
+        {
+            string why;
+            bool incomplete;
+            string good = "StratagemMacro link 1\nseq 1793000000 3\ncall Orbital Laser\nscancode 0\n"
+                + "step k 162 1 50 -\nstep k 87 1 30 r\nstep k 87 0 30 -\nstep k 38 1 30 xr\nstep k 38 0 30 x\n"
+                + "step m 6 1 30 -\nstep m 6 0 30 -\nstep k 162 0 0 -\nend 1793000000 3\n";
+            Request r = Parse(good, out why, out incomplete);
+            Check(o, r != null && r.Problem == null, "a whole request parses" + (why != null ? " (" + why + ")" : ""));
+            if (r != null)
+            {
+                Check(o, r.Seq == "1793000000 3" && r.Name == "Orbital Laser" && !r.Cancel, "seq and name");
+                Check(o, r.Steps.Count == 8 && r.TotalMs == 230, "8 steps, 230 ms");
+                Check(o, r.Steps[1].Repress && !r.Steps[1].Extended && r.Steps[3].Extended && r.Steps[3].Repress, "flags");
+                Check(o, r.Steps[5].Mouse && r.Steps[5].Vk == 6 && r.Steps[5].Down, "a mouse button");
+            }
+            r = Parse(good.Replace("\n", "\r\n"), out why, out incomplete);
+            Check(o, r != null && r.Problem == null, "CRLF is read too");
+            r = Parse(good.Substring(0, good.Length - 20), out why, out incomplete);
+            Check(o, r == null && incomplete, "a file being written is incomplete");
+            r = Parse("StratagemMacro link 1\nseq 5 6\ncancel\nend 5 6\n", out why, out incomplete);
+            Check(o, r != null && r.Problem == null && r.Cancel && r.Steps.Count == 0, "a cancel");
+            r = Parse("StratagemMacro link 1\nseq 5 7\nkeys\nend 5 7\n", out why, out incomplete);
+            Check(o, r != null && r.Problem == null && r.Keys && !r.Cancel && r.Steps.Count == 0,
+                "a keys request (read the game's bindings again)");
+            Check(o, Parse("StratagemMacro link 2\nseq 5 6\ncancel\nend 5 6\n", out why, out incomplete) == null && !incomplete,
+                "another protocol: not answered");
+            Check(o, Parse(good.Replace("seq 1793000000 3", "seq x 3").Replace("end 1793000000 3", "end x 3"), out why, out incomplete) == null
+                && !incomplete, "a bad seq: not answered (no number to answer)");
+            r = Parse(good.Replace("step k 87 1 30 r", "step k 87 1 3000 r"), out why, out incomplete);
+            Check(o, Refused(good.Replace("step k 87 1 30 r", "step k 87 1 3000 r")) && r.Seq == "1793000000 3"
+                && r.Name == "Orbital Laser", "a wait over 1000 ms is refused, the request's number kept to answer it");
+            Check(o, Refused(good.Replace("step m 6 1 30 -", "step m 7 1 30 -")), "a mouse button that is none is refused");
+            Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 0 1 50 -")), "key 0 is refused");
+            Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 91 1 50 -")), "the Windows key is refused");
+            Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 173 1 50 -")), "a volume key is refused");
+            Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 95 1 50 -")), "the sleep key is refused");
+            r = Parse(good.Replace("step k 162 1 50 -", "step k 90 1 50 -").Replace("step k 87 0 30 -",
+                "step k 192 0 30 -"), out why, out incomplete);
+            Check(o, r != null && r.Problem == null, "Z and ` are keys a call has");
+            r = Parse(good.Replace("scancode 0\n", "scancode 0\n" + new string('\n', Link.MaxBytes)), out why,
+                out incomplete);
+            Check(o, r == null && !incomplete && why == "over " + Link.MaxBytes + " bytes",
+                "a link file over " + Link.MaxBytes + " bytes is no request (" + why + ")");
+            Check(o, Refused(good.Replace("step k 162 1 50 -", "step k 162 1 50 q")), "an unknown flag is refused");
+            Parse(good.Replace("step k 162 1 50 -", "step k 162 1 50 \u001b"), out why, out incomplete);
+            Check(o, why == "line 5: unknown flag #27", "an unknown flag not printable: its number in the window (" + why + ")");
+            Check(o, Refused(good.Replace("call Orbital Laser", "call Orbital\u00e9")), "a name that is not ASCII is refused");
+            Check(o, Refused(good.Replace("scancode 0", "volume 11")), "a line not known is refused");
+            Check(o, Refused("StratagemMacro link 1\nseq 5 8\ncall X\nscancode 0\nend 5 8\n"), "a call with no step is refused");
+            Check(o, Refused("StratagemMacro link 1\nseq 5 9\nkeys now\nend 5 9\n"), "a keys request with more is refused");
+            r = Parse(Steps(64, 0), out why, out incomplete);
+            Check(o, r != null && r.Problem == null && r.Steps.Count == 64 && r.TotalMs == 6000, "64 steps, 6000 ms in all: run"
+                + (why != null ? " (" + why + ")" : ""));
+            Check(o, Refused(Steps(65, 0)), "65 steps are refused");
+            Check(o, Refused(Steps(7, 1)), "6001 ms in all is refused");
+            string status = Link.Status("0.7.2", "1 2", "done 120");
+            Check(o, status == "StratagemMacro companion 1\nversion 0.7.2\nseq 1 2\nresult done 120\nend 1 2\n", "the status text");
+            Check(o, Marshal.SizeOf(typeof(Native.Input)) == (IntPtr.Size == 8 ? 40 : 28), "the INPUT record's size");
+            string head = GameKeys.Header + "\nversion 0.7.2\n";
+            string input = "// This file is the input config save file.\nPlayer = {\n\tX = [ { trigger = \"Tap\" device_type = \"Keyboard\" input = \"q\" } ]\n}\n"
+                + "Stratagem = {\n\tStart = [\n\t\t{\n\t\t\ttrigger = \"Hold\"\n\t\t\tdevice_type = \"PadDS\"\n\t\t\tinput = \"L1\"\n\t\t}\n"
+                + "\t\t{\n\t\t\ttrigger = \"Press\"\n\t\t\tdevice_type = \"Keyboard\"\n\t\t\tinput = \"b\"\n\t\t\tthreshold = 0.20000000298023224\n"
+                + "\t\t\tinput_type = \"Button\"\n\t\t\tfixed_layout_id = 48\n\t\t}\n\t]\n"
+                + "\tUp = [ { trigger = \"Press\" device_type = \"Keyboard\" input = \"left ctrl\" combine = \"Overlap\" }"
+                + " { trigger = \"Press\" device_type = \"Keyboard\" input = \"w\" }"
+                + " { trigger = \"Press\" device_type = \"Mouse\" input = \"MouseButton4\" } ]\n"
+                + "\tDown = [ { trigger = \"Press\" device_type = \"PadXBOX\" input = \"XboxDown\" } ]\n}\n"
+                + "settings = {\n\tmouse_sensitivity = [\n\t\t0.08999999612569809\n\t\t0.08999999612569809\n\t]\n}\n";
+            string keys = GameKeys.Describe("0.7.2", input, true, null);
+            Check(o, keys == head + "from game\nkey start Press 0.2 Keyboard b\nkey up Press 0 Mouse MouseButton4\nkey down none\n"
+                + "key left Press 0 Keyboard a\nkey right Press 0 Keyboard d\nend\n",
+                "the game's keys: those changed, a combination left out, a gamepad's only none, the rest the game's defaults");
+            Check(o, GameKeys.Describe("0.7.2", input.Replace("\n", "\r\n"), true, null) == keys, "the game's keys: CRLF read too");
+            Check(o, GameKeys.Describe("0.7.2", null, true, null) == head + "from default\nkey start Hold 0 Keyboard left ctrl\n"
+                + "key up Press 0 Keyboard w\nkey down Press 0 Keyboard s\nkey left Press 0 Keyboard a\nkey right Press 0 Keyboard d\nend\n",
+                "no input file in the game's folder: the game's defaults");
+            Check(o, GameKeys.Describe("0.7.2", null, false, "no Steam user logged in") == head + "from none\nwhy no Steam user logged in\nend\n",
+                "no folder: not known, and why");
+            Check(o, GameKeys.Describe("0.7.2", "Stratagem = {\n\tStart = [ { input = \"b\"", true, null).StartsWith(head
+                + "from none\nwhy " + GameKeys.InputFile + " unreadable: ", StringComparison.Ordinal), "a broken input file: not known");
+            Check(o, GameKeys.Summary("en", keys) == "the game's stratagem keys: start Press 0.2 Keyboard b, up Press 0 Mouse MouseButton4, "
+                + "down none, left Press 0 Keyboard a, right Press 0 Keyboard d", "the keys in the window");
+            o.WriteLine(failures == 0 ? "all passed" : failures + " failed");
+            return failures == 0 ? 0 : 1;
         }
     }
 }
